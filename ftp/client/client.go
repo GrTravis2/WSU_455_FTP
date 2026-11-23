@@ -132,10 +132,6 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
-	reply, err := client.sendCmd(pi.MakeRetrCmd(path))
-	if err != nil {
-		return err
-	}
 	// if server port is invalid, should get caught at login -> dont check :)
 	dataPort, _ := strconv.Atoi(client.serverPort)
 	// retr sets up data connection from server, listen and accept
@@ -144,7 +140,17 @@ func (client *clientSession) Retrieve(path string) error {
 		return fmt.Errorf("Unable to open TCP listener: %v", err)
 	}
 	defer listener.Close()
+
+	// send command and catch responses
+	reply, err := client.sendCmd(pi.MakeRetrCmd(path))
+	if err != nil {
+		return err
+	}
 	switch reply.Code {
+	// if not file status ok -> error
+	// else listen again for transfer success msg
+	// if 2nd msg != success -> error
+	// return
 	case constants.FileTransferSuccessfulReply.Code:
 		return nil
 	default:
