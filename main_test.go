@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -314,8 +315,10 @@ func TestClientCancellation(t *testing.T) {
 						}
 					}
 				}
-				close(ready)
-				if _, err := reader.ReadByte(); err != io.EOF {
+				if phase != "idle" {
+					close(ready)
+				}
+				if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
 					t.Errorf("expected connection closed on cancellation, found %v", err)
 				}
 			})
@@ -323,8 +326,23 @@ func TestClientCancellation(t *testing.T) {
 			defer cancel()
 			input, writer := io.Pipe()
 			t.Cleanup(func() { input.Close(); writer.Close() })
+			var output io.Writer = io.Discard
+			if phase == "idle" {
+				outputReader, outputWriter := io.Pipe()
+				t.Cleanup(func() { outputReader.Close(); outputWriter.Close() })
+				output = outputWriter
+				go func() {
+					defer outputReader.Close()
+					// Wait until the client has read the login reply and reached its prompt.
+					if _, err := bufio.NewReader(outputReader).ReadString('>'); err != nil {
+						t.Errorf("reading client prompt: %v", err)
+						return
+					}
+					close(ready)
+				}()
+			}
 			done := make(chan error, 1)
-			go func() { done <- run(ctx, args, input, io.Discard) }()
+			go func() { done <- run(ctx, args, input, output) }()
 			if _, err := io.WriteString(writer, "password\n"); err != nil {
 				t.Fatal(err)
 			}
