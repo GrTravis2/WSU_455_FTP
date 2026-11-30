@@ -545,7 +545,29 @@ func retrieveHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	common.NotImplementedError()
+	file, err := os.Open(path)
+	// if the open fails this will return a missing file and for any other it will return the errdataserver.
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist){
+			return constants.ErrFileNotFound
+		}
+		return constants.ErrDataServerIssue
+	}
+	info, err := file.Stat()
+	// closes the file.
+	defer file.Close()
+	// if the lookup fails the helper won't be able to continue so it raises an error.
+	if err != nil {
+		return constants.ErrDataServerIssue
+	}
+	// checks to make sure there is a file, if there isnt one it will return errfilenotfound.
+	if info.IsDir() {
+		return constants.ErrFileNotFound
+	}
+	_, err = io.Copy(conn, file)
+	if err != nil {
+		return constants.ErrDataConnectionClosed
+	}
 	return nil
 }
 
