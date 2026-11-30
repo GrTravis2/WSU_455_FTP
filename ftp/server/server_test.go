@@ -223,7 +223,7 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		{"TYPE L 8", "502 Command not implemented\r\n", "not impl"},
 		{"MODE S", "502 Command not implemented\r\n", "not impl"},
 		{"STRU F", "502 Command not implemented\r\n", "not impl"},
-		// {"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
+		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
 	}
 	for _, tc := range testCases {
 		// the next command must work even when both arrive in one write

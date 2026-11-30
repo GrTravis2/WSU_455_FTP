@@ -379,7 +379,8 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 		dataIp = session.dataIP
 	}
 	if session.dataPort == "" { // same for port, but fallback to default port
-		dataPort = session.clientPort
+		portNum, _ := strconv.Atoi(session.clientPort) // trust port is good
+		dataPort = fmt.Sprintf("%d", portNum-1)
 	} else {
 		dataPort = session.dataPort
 	}
@@ -424,7 +425,8 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		dataIp = session.dataIP
 	}
 	if session.dataPort == "" { // same for port, but fallback to default port
-		dataPort = session.clientPort
+		portNum, _ := strconv.Atoi(session.clientPort) // trust port is good
+		dataPort = fmt.Sprintf("%d", portNum-1)
 	} else {
 		dataPort = session.dataPort
 	}
@@ -508,7 +510,8 @@ func dataSessionHandler(
 	conn, err := dialer.Dial("tcp", destIP+":"+destPort)
 	if err != nil { // err connecting to destination
 		// send error through chan and return
-		dataChan <- transferJob{fileOp, path, constants.DataConnectionFailToOpenReply}
+		dataChan <- transferJob{fileOp, path, pi.MakeFTPReply(425, fmt.Sprintf("actual error: %v", err))}
+		// dataChan <- transferJob{fileOp, path, constants.DataConnectionFailToOpenReply}
 		return
 	}
 	defer conn.Close()
@@ -545,7 +548,7 @@ func retrieveHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	common.NotImplementedError()
+	// common.NotImplementedError()
 	return nil
 }
 
@@ -556,6 +559,6 @@ func storeHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	common.NotImplementedError()
+	// common.NotImplementedError()
 	return nil
 }

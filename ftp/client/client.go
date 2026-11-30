@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"strings"
 	"time"
 
 	"wsu455ftp/ftp/common"
@@ -23,6 +24,9 @@ type clientSession struct {
 	serverPort string
 	openConn   net.Conn
 	reader     bufio.Reader
+	Type       pi.TypeCode
+	Mode       pi.ModeCode
+	Structure  pi.StructureCode
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
@@ -40,6 +44,9 @@ func NewSession(user string, pass string, serverIP string, serverPort string) (c
 		serverPort: serverPort,
 		openConn:   conn,
 		reader:     *bufio.NewReader(conn),
+		Type:       pi.ASCII,
+		Mode:       pi.STREAM,
+		Structure:  pi.FILE,
 	}
 	// check server is available, it always sends a reply when initiating a connection!
 	reply, err := common.WaitForReply(client.openConn, &client.reader)
@@ -132,41 +139,75 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
+	return fileOperationHelper(client, path, pi.MakeRetrCmd(path), retrieveHelper)
+}
+
+func (client *clientSession) Store(path string) error {
+	return fileOperationHelper(client, path, pi.MakeStorCmd(path), storeHelper)
+}
+
+func fileOperationHelper(
+	client *clientSession,
+	path string,
+	cmd pi.FTPCommand,
+	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+) error {
 	// if server port is invalid, should get caught at login -> dont check :)
-	dataPort, _ := strconv.Atoi(client.serverPort)
+	clientIp, clientPort, found := strings.Cut(client.openConn.LocalAddr().String(), ":")
+	if !found {
+		return fmt.Errorf("Invalid client IP string '%s', did you use IPv6??", client.openConn.LocalAddr().String())
+	}
+	dataPort, _ := strconv.Atoi(clientPort)
 	// retr sets up data connection from server, listen and accept
-	listener, err := net.Listen("tcp", client.serverIp+":"+fmt.Sprintf("%d", dataPort-1))
+	listener, err := net.Listen("tcp", clientIp+":"+fmt.Sprintf("%d", dataPort-1))
 	if err != nil { // error setting up listener
 		return fmt.Errorf("Unable to open TCP listener: %v", err)
 	}
 	defer listener.Close()
 
 	// send command and catch responses
-	reply, err := client.sendCmd(pi.MakeRetrCmd(path))
+	reply, err := client.sendCmd(cmd)
 	if err != nil {
 		return err
 	}
-	switch reply.Code {
-	// if not file status ok -> error
-	// else listen again for transfer success msg
-	// if 2nd msg != success -> error
-	// return
-	case constants.FileTransferSuccessfulReply.Code:
-		return nil
-	default:
-		return fmt.Errorf("Retrieve command unsuccesful: %s", reply.String())
+	// check if data transfer started
+	if reply.Code != constants.FileStatusOkReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
+	dataConn, err := listener.Accept()
+	if err != nil { // error setting up listener
+		return fmt.Errorf("Unable to accept incoming TCP connection: %v", err)
+	}
+	defer dataConn.Close()
+	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
+	if err != nil { // error in retrieve file operation
+		return fmt.Errorf("File operation failed failed: %v", reply.String())
+	}
+	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	if reply.Code != constants.FileTransferSuccessfulReply.Code {
+		return fmt.Errorf("File operation failed failed: %v", reply.String())
+	}
+	return nil
 }
 
-func (client *clientSession) Store(path string) error {
-	reply, err := client.sendCmd(pi.MakeStorCmd(path))
-	if err != nil {
-		return err
-	}
-	switch reply.Code {
-	case constants.FileTransferSuccessfulReply.Code:
-		return nil
-	default:
-		return fmt.Errorf("Store command unsuccessful: %s", reply.String())
-	}
+func retrieveHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// common.NotImplementedError()
+	return nil
+}
+
+func storeHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// common.NotImplementedError()
+	return nil
 }

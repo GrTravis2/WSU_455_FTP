@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
 	nvtascii "wsu455ftp/telnet/nvt-ascii"
@@ -29,6 +30,7 @@ const (
 	RETR                     // RETR <path-name ::= string>
 	STOR                     //	STOR <path-name ::= string>
 	NOOP                     // NOOP
+	PASV                     // PASV
 )
 
 // Implement Stringer interface for enum pretty printing
@@ -54,6 +56,8 @@ func (t FTPTokenType) String() string {
 		return "STOR"
 	case NOOP:
 		return "NOOP"
+	case PASV:
+		return "PASV"
 	default:
 		log.Panicf("missing Stringer for token %v, please add it!", uint(t))
 		return ""
@@ -196,6 +200,7 @@ var CMDMAPPING = map[string]FTPCommand{
 	"RETR": {RETR, RetrArgs{}},
 	"STOR": {STOR, StorArgs{}},
 	"NOOP": {NOOP, nil},
+	"PASV": {PASV, nil},
 }
 
 // parse errors which the server can turn into FTP replies
@@ -237,7 +242,7 @@ func parse(words []string) ([]FTPCommand, error) {
 		// if parsing a command with args
 		var parsedCmd FTPCommand
 		var err error
-		if cmd.Token != QUIT && cmd.Token != NOOP {
+		if cmd.Args != nil { // if cmd has args
 			if len(args) == 0 {
 				return []FTPCommand{}, missingRequiredArgError(cmd.Token, args)
 			}
@@ -449,6 +454,7 @@ func MakeStruCmd(code StructureCode) FTPCommand { return FTPCommand{STRU, Struct
 func MakeRetrCmd(path string) FTPCommand        { return FTPCommand{RETR, RetrArgs{path}} }
 func MakeStorCmd(path string) FTPCommand        { return FTPCommand{STOR, StorArgs{path}} }
 func MakeNOOPCmd() FTPCommand                   { return FTPCommand{NOOP, nil} }
+func MakePASVCmd() FTPCommand                   { return FTPCommand{PASV, nil} }
 
 // FTP Replies
 type FTPReply struct {
@@ -482,4 +488,29 @@ func ParseFTPReply(msg string) (FTPReply, error) {
 // helper for creating FTP replies
 func MakeFTPReply(code uint32, msg string) FTPReply {
 	return FTPReply{Code: code, Msg: msg}
+}
+
+// Special case for Passive mode reply which gives data conn info
+func MakeFTPPasvReply(arg PortArgs) FTPReply {
+	return FTPReply{227, fmt.Sprintf("Entering Passive Mode (%s)", arg.String())}
+}
+
+// Special PASV reply contains port args to be used in establishing data connection
+func ParseFTPPasvReply(reply FTPReply) (PortArgs, error) {
+	if reply.Code != 227 {
+		return PortArgs{}, fmt.Errorf("PASV reply must have code 227, found %d", reply.Code)
+	}
+	re := regexp.MustCompile(`\((.*)\)`) // capture all contents in the parens
+	match := re.FindStringSubmatch(reply.Msg)
+	if match == nil {
+		return PortArgs{}, fmt.Errorf("PASV reply must have PORT args wrapped in parentheses, found %s", reply.Msg)
+	}
+
+	arg, err := parsePort(match[1])
+	if err != nil {
+		return PortArgs{}, err
+	}
+	portArg, _ := arg.Args.(PortArgs)
+
+	return portArg, nil
 }
