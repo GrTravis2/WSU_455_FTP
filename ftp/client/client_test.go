@@ -2,6 +2,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -168,6 +169,29 @@ func TestClientClose(t *testing.T) {
 			}
 			if b, err := bufio.NewReader(peer).ReadByte(); err != io.EOF {
 				t.Fatalf("expected EOF without a QUIT command, found byte %q and error %v", b, err)
+			}
+		})
+	}
+}
+
+func TestNewSessionContextErrors(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+	deadlineCtx, deadlineCancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer deadlineCancel()
+	var testCases = []struct {
+		caseName string
+		ctx      context.Context
+		wantErr  error
+	}{
+		{"canceled", canceledCtx, context.Canceled},
+		{"deadline exceeded", deadlineCtx, context.DeadlineExceeded},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			_, err := NewSessionContext(tc.ctx, constants.DEFAULT_USER, constants.DEFAULT_PASS, "127.0.0.1", constants.DEFAULT_CONTROL_PORT)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("expected error matching %v, found %v", tc.wantErr, err)
 			}
 		})
 	}

@@ -36,7 +36,7 @@ func NewSessionContext(ctx context.Context, user string, pass string, ipV4 strin
 	dialer := net.Dialer{Timeout: time.Second * 5}
 	conn, err := dialer.DialContext(ctx, "tcp", ipV4+":"+port)
 	if err != nil {
-		return clientSession{}, fmt.Errorf("unable to establish connection: %v", err)
+		return clientSession{}, fmt.Errorf("unable to establish connection: %w", err)
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()

@@ -55,7 +55,7 @@ func run(ctx context.Context, args []string, input io.Reader, output io.Writer) 
 		return nil
 	}
 	if operation != "server" && operation != "client" {
-		return fmt.Errorf("unknown operation %q; use server or client (see --help)", operation)
+		return fmt.Errorf("unknown operation %q\n%s", operation, usage)
 	}
 	flags := flag.NewFlagSet(operation, flag.ContinueOnError)
 	var flagOutput strings.Builder

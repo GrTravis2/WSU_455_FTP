@@ -61,6 +61,17 @@ func TestArguments(t *testing.T) {
 	}
 }
 
+func TestUnknownOperation(t *testing.T) {
+	var output bytes.Buffer
+	err := run(t.Context(), []string{"other"}, strings.NewReader(""), &output)
+	if err == nil || !strings.HasSuffix(err.Error(), usage) || strings.Count(err.Error(), "unknown operation") != 1 {
+		t.Fatalf("expected one unknown operation error with usage, found %v", err)
+	}
+	if output.Len() != 0 {
+		t.Fatalf("unknown operation error appeared on stdout: %q", output.String())
+	}
+}
+
 func TestFlagErrors(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
