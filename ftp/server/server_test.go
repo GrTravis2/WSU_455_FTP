@@ -10,6 +10,10 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"bytes"
+	"math/rand"
+	"os"
+	"path/filepath"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
 )
@@ -265,21 +269,20 @@ func TestControlSessionHandlers(t *testing.T) {
 // Compare two control sessions, return true if all values outside of the mock
 // database map are the same, false otherwise.
 func ControlSessionsMatch(lhs *controlSession, rhs *controlSession) bool {
-	match := (lhs.Path == rhs.Path &&
+	return lhs.Path == rhs.Path &&
 		lhs.Type == rhs.Type &&
 		lhs.Mode == rhs.Mode &&
 		lhs.Structure == rhs.Structure &&
-		lhs.Done == rhs.Done)
-
-	return match
+		lhs.Done == rhs.Done
 }
 
 // Temp file Helper
 func TempFileHelper(t *testing.T, data []byte) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "test.txt")
-	err := os.WriteFile(path, data, 0o644)
-	if (err != nil){t.Fatal(err)}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	return path
 }
 
@@ -299,14 +302,16 @@ func MakePayload(size int) []byte{
 
 // run-retrieve Helper
 // this will connect a fake client to the retrievehelper
-func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode) []byte {
+func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode) ([]byte, error) {
 	t.Helper()
 	server, client := net.Pipe()
+	defer client.Close()
 	server.SetDeadline(time.Now().Add(3 * time.Second))
 	client.SetDeadline(time.Now().Add(3 * time.Second))
+
 	var reciever []byte
 	var readError error
-	var endChannel make(chan struct{})
+	endChannel := make(chan struct{})
 	go func(){
 		reciever, readError = io.ReadAll(client)
 		close(endChannel)
@@ -317,7 +322,6 @@ func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode) []byte {
 	if readError != nil {
 		t.Fatal(readError)
 	}
-	client.Close()
 	return reciever, helpErr
 }
 
@@ -339,7 +343,7 @@ func CompareBytesHelper(t *testing.T, recieved []byte, wanted []byte, caseFail s
 func TestRetrieveHelperSmallFile(t *testing.T) {
 	testString := []byte("test line one\ntest line two\n")
 	path := TempFileHelper(t, testString)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -350,7 +354,7 @@ func TestRetrieveHelperSmallFile(t *testing.T) {
 func TestRetrieveHelperEmptyFile(t *testing.T) {
 	testString := []byte("")
 	path := TempFileHelper(t, testString)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -361,7 +365,7 @@ func TestRetrieveHelperEmptyFile(t *testing.T) {
 func TestRetrieveHelperBinaryFile(t *testing.T) {
 	testdata := MakePayload(300)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -372,9 +376,24 @@ func TestRetrieveHelperBinaryFile(t *testing.T) {
 func TestRetrieveHelperLargeFile(t *testing.T) {
 	testdata := MakePayload(4*1024*1024 + 133)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
 	CompareBytesHelper(t, retrieved, testdata, "large file")
+}
+
+// Verifies that retrieving a file that does not exist wil return not found and sends nothing over the connection.
+func TestRetrieveHelperMissingFile(t *testing.T){
+	path := filepath.Join(t.TempDir(), "does-not-exist.txt")
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	if err == nil{
+		t.Fatalf("Expected an error for a missing file, found nil")
+	}
+	if !errors.Is(err, constants.ErrFileNotFound){
+		t.Fatalf("Expected ErrFileNotFound, found %v", err)
+	}
+	if len(retrived) != 0 {
+		t.Fatalf("Expected no bytes sent, found %d", len(retrieved))
+	}
 }
