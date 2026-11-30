@@ -393,7 +393,29 @@ func TestRetrieveHelperMissingFile(t *testing.T){
 	if !errors.Is(err, constants.ErrFileNotFound){
 		t.Fatalf("Expected ErrFileNotFound, found %v", err)
 	}
-	if len(retrived) != 0 {
+	if len(retrieved) != 0 {
 		t.Fatalf("Expected no bytes sent, found %d", len(retrieved))
+	}
+}
+
+// Verifies that retrieving the directory returns ERRFileNotFound and sends nothing
+func TestRetrieveHelperDirectoryPath(t *testing.T){
+	path := t.TempDir()
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	if err == nil{
+		t.Fatalf("Expected an error for a directory, found nil")
+	}
+	if !errors.Is(err, constants.ErrFileNotFound){
+		t.Fatalf("Expected ErrFileNotFound, found %v", err)
+	}
+	if len(retrieved) != 0 {
+		t.Fatalf("Expected no bytes sent, found %d", len(retrieved))
+	}
+}
+
+
+func TestRetrieveHelperUnreadableFile(t *testing.T){
+	if runtime.G00S == "windows" || os.Geteuid() == 0 {
+		t.Skip
 	}
 }
