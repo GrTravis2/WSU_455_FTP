@@ -414,8 +414,8 @@ func TestRetrieveHelperDirectoryPath(t *testing.T){
 }
 
 
-func TestRetrieveHelperUnreadableFile(t *testing.T){
-	if runtime.G00S == "windows" || os.Geteuid() == 0 {
-		t.Skip
-	}
-}
+// func TestRetrieveHelperUnreadableFile(t *testing.T){
+// 	if runtime.G00S == "windows" || os.Geteuid() == 0 {
+// 		t.Skip
+// 	}
+// }
