@@ -13,6 +13,7 @@ import (
 	"bytes"
 	"math/rand"
 	"os"
+	"errors"
 	"path/filepath"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
@@ -383,7 +384,7 @@ func TestRetrieveHelperLargeFile(t *testing.T) {
 	CompareBytesHelper(t, retrieved, testdata, "large file")
 }
 
-// Verifies that retrieving a file that does not exist wil return not found and sends nothing over the connection.
+// Verifies that retrieving a file that does not exist will return not found and sends nothing over the connection.
 func TestRetrieveHelperMissingFile(t *testing.T){
 	path := filepath.Join(t.TempDir(), "does-not-exist.txt")
 	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
