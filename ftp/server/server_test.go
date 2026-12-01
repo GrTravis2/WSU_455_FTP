@@ -317,7 +317,7 @@ func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode) ([]byte,
 		reciever, readError = io.ReadAll(client)
 		close(endChannel)
 	}()
-	helpErr := retrieveHelper(server, path, fileType, pi.STREAM, pi.FILE)
+	helpErr := retrieveHelper(server, path, fileType, pi.STREAM, fileStructure)
 	server.Close()
 	<- endChannel
 	if readError != nil {
