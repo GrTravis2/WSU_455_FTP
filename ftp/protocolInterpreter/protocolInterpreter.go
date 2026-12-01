@@ -74,12 +74,10 @@ type FTPCommand struct {
 // NOTE: this function just converts to string, does not handle
 // formatting such as adding CRLF
 func (cmd FTPCommand) String() string {
-	switch cmd.Token {
-	case QUIT, NOOP:
+	if cmd.Args == nil {
 		return fmt.Sprintf("%s", cmd.Token.String())
-	default:
-		return fmt.Sprintf("%s %s", cmd.Token.String(), cmd.Args.String())
 	}
+	return fmt.Sprintf("%s %s", cmd.Token.String(), cmd.Args.String())
 }
 
 /* Standard Type Args

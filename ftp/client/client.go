@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
-	"strings"
 	"time"
 
 	"wsu455ftp/ftp/common"
@@ -85,7 +83,6 @@ func (client *clientSession) sendCmd(cmd pi.FTPCommand) (pi.FTPReply, error) {
 }
 
 func (client *clientSession) login() error {
-
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakeUserCmd(client.username))
@@ -139,32 +136,61 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
-	return fileOperationHelper(client, path, pi.MakeRetrCmd(path), retrieveHelper)
+	// establish connection to FTP server
+	// start with sending username and checking reply
+	reply, err := client.sendCmd(pi.MakePASVCmd())
+	if err != nil {
+		return err
+	}
+	dataPortInfo, err := pi.ParseFTPPasvReply(reply)
+	addr := net.JoinHostPort(dataPortInfo.Ip.String(), fmt.Sprintf("%d", dataPortInfo.Port))
+	dataConn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("unable to connect to server: %v", err)
+	}
+
+	return fileOperationHelper(
+		client,
+		dataConn,
+		path,
+		pi.MakeRetrCmd(path),
+		retrieveHelper,
+	)
 }
 
 func (client *clientSession) Store(path string) error {
-	return fileOperationHelper(client, path, pi.MakeStorCmd(path), storeHelper)
+	// establish connection to FTP server
+	// start with sending username and checking reply
+	reply, err := client.sendCmd(pi.MakePASVCmd())
+	if err != nil {
+		return err
+	}
+	dataPortInfo, err := pi.ParseFTPPasvReply(reply)
+	if err != nil {
+		return err
+	}
+	addr := net.JoinHostPort(dataPortInfo.Ip.String(), fmt.Sprintf("%d", dataPortInfo.Port))
+	dataConn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("unable to connect to server: %v", err)
+	}
+
+	return fileOperationHelper(
+		client,
+		dataConn,
+		path,
+		pi.MakeStorCmd(path),
+		storeHelper,
+	)
 }
 
 func fileOperationHelper(
 	client *clientSession,
+	dataConn net.Conn,
 	path string,
 	cmd pi.FTPCommand,
 	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
-	// if server port is invalid, should get caught at login -> dont check :)
-	clientIp, clientPort, found := strings.Cut(client.openConn.LocalAddr().String(), ":")
-	if !found {
-		return fmt.Errorf("Invalid client IP string '%s', did you use IPv6??", client.openConn.LocalAddr().String())
-	}
-	dataPort, _ := strconv.Atoi(clientPort)
-	// retr sets up data connection from server, listen and accept
-	listener, err := net.Listen("tcp", clientIp+":"+fmt.Sprintf("%d", dataPort-1))
-	if err != nil { // error setting up listener
-		return fmt.Errorf("Unable to open TCP listener: %v", err)
-	}
-	defer listener.Close()
-
 	// send command and catch responses
 	reply, err := client.sendCmd(cmd)
 	if err != nil {
@@ -174,10 +200,6 @@ func fileOperationHelper(
 	if reply.Code != constants.FileStatusOkReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
-	dataConn, err := listener.Accept()
-	if err != nil { // error setting up listener
-		return fmt.Errorf("Unable to accept incoming TCP connection: %v", err)
-	}
 	defer dataConn.Close()
 	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
 	if err != nil { // error in retrieve file operation
@@ -185,7 +207,7 @@ func fileOperationHelper(
 	}
 	reply, err = common.WaitForReply(client.openConn, &client.reader)
 	if reply.Code != constants.FileTransferSuccessfulReply.Code {
-		return fmt.Errorf("File operation failed failed: %v", reply.String())
+		return fmt.Errorf("File operation failed: %v", reply.String())
 	}
 	return nil
 }

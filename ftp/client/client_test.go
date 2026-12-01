@@ -77,7 +77,7 @@ func TestClientLogin(t *testing.T) {
 
 func TestClientStore(t *testing.T) {
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
-	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, "0")
+	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, DUMMPY_PORT)
 	if err != nil {
 		t.Fatalf("error creating new control session: %v", err)
 	}
@@ -111,7 +111,12 @@ func TestClientStore(t *testing.T) {
 
 func TestClientRetrieve(t *testing.T) {
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
-	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, "0")
+	client, err := NewSession(
+		constants.DEFAULT_USER,
+		constants.DEFAULT_PASS,
+		DUMMY_IP,
+		DUMMPY_PORT,
+	)
 	if err != nil {
 		t.Fatalf("error creating new control session: %v", err)
 	}

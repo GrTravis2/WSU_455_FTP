@@ -13,6 +13,8 @@ const DEFAULT_DATA_PORT string = "20"
 const DEFAULT_USER string = "user"
 const DEFAULT_PASS string = "password"
 
+const PASV_REPLY_CODE uint32 = 227
+
 /* Constant Replies */
 var ServiceReadyReply = pi.MakeFTPReply(220, "Service ready")
 var UsernameOkReply = pi.MakeFTPReply(331, "User name ok, need password")
@@ -32,3 +34,4 @@ var ErrFailedDataConnection = errors.New("Unable to establish data connection")
 var ErrDataConnectionClosed = errors.New("Data connection closed unexpectedly")
 var ErrDataServerIssue = errors.New("Data transfer failed due to server error")
 var ErrFileNotFound = errors.New("Data transfer failed due file not found")
+var ErrDataConnectionNotEstablished = errors.New("Data transfer failed, PASV command is required to establish PORT info")

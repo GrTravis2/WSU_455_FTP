@@ -65,7 +65,7 @@ func TestControlSessionLifecycle(t *testing.T) {
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
-	wait := startControlSession(t, makeDefaultControlSession(conn, ServerIP, ServerPort))
+	wait := startControlSession(t, makeDefaultControlSession(conn))
 	reader := bufio.NewReader(client)
 	readControlReply(t, reader, "220 Service ready\r\n", "service ready greeting")
 	if _, err := io.WriteString(client, "USER user\r\n"); err != nil {
@@ -110,7 +110,7 @@ func TestControlSessionDisconnect(t *testing.T) {
 			if caseName == "before greeting" {
 				client.Close()
 			}
-			wait := startControlSession(t, makeDefaultControlSession(conn, ServerIP, ServerPort))
+			wait := startControlSession(t, makeDefaultControlSession(conn))
 			if caseName != "before greeting" {
 				readControlReply(t, bufio.NewReader(client), "220 Service ready\r\n", caseName)
 				if caseName == "partial command" {
@@ -170,7 +170,7 @@ func TestControlSessionFailedWrite(t *testing.T) {
 			t.Cleanup(func() { client.Close() })
 			client.SetDeadline(time.Now().Add(3 * time.Second))
 			failingConn := &failingWriteConn{Conn: conn, failAt: tc.failAt, short: tc.short}
-			wait := startControlSession(t, makeDefaultControlSession(failingConn, ServerIP, ServerPort))
+			wait := startControlSession(t, makeDefaultControlSession(failingConn))
 			reader := bufio.NewReader(client)
 			if tc.command != "" {
 				readControlReply(t, reader, "220 Service ready\r\n", tc.caseName)
@@ -190,7 +190,7 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
-	wait := startControlSession(t, makeDefaultControlSession(conn, ServerIP, ServerPort))
+	wait := startControlSession(t, makeDefaultControlSession(conn))
 	reader := bufio.NewReader(client)
 	readControlReply(t, reader, "220 Service ready\r\n", "service ready greeting")
 	if _, err := io.WriteString(client, "USER user\r\n"); err != nil {

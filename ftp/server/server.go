@@ -10,10 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
-	"strconv"
-	"strings"
 	"sync"
 	"time"
 	"wsu455ftp/ftp/common"
@@ -23,20 +22,15 @@ import (
 
 // Session state used to apply commands
 type controlSession struct {
-	controlConn net.Conn
-	Path        string
-	Type        pi.TypeCode
-	Mode        pi.ModeCode
-	Structure   pi.StructureCode
-	Done        bool
-	MockDB      map[string]string
-	serverIp    string
-	serverPort  string
-	clientIP    string
-	clientPort  string
-	dataChan    chan transferJob
-	dataIP      string
-	dataPort    string
+	controlConn      net.Conn
+	dataConnListener net.Listener
+	Path             string
+	Type             pi.TypeCode
+	Mode             pi.ModeCode
+	Structure        pi.StructureCode
+	Done             bool
+	MockDB           map[string]string
+	dataChan         chan transferJob
 }
 
 type transferJob struct {
@@ -47,20 +41,17 @@ type transferJob struct {
 
 func makeDefaultControlSession(
 	controlConn net.Conn,
-	serverIP string,
-	serverPort string,
 ) controlSession {
 	return controlSession{
-		controlConn: controlConn,
-		Path:        "",
-		Type:        pi.ASCII,
-		Mode:        pi.STREAM,
-		Structure:   pi.FILE,
-		Done:        false,
-		MockDB:      map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS},
-		dataChan:    make(chan transferJob, 32),
-		serverIp:    serverIP,
-		serverPort:  serverPort,
+		controlConn:      controlConn,
+		dataConnListener: nil,
+		Path:             "",
+		Type:             pi.ASCII,
+		Mode:             pi.STREAM,
+		Structure:        pi.FILE,
+		Done:             false,
+		MockDB:           map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS},
+		dataChan:         make(chan transferJob, 32),
 	}
 }
 
@@ -101,18 +92,11 @@ func Run(
 				}
 			} else {
 				// spin off a control session thread
-				default_session := makeDefaultControlSession(conn, serverIP, serverPort)
+				default_session := makeDefaultControlSession(conn)
 				mutex.Lock()
 				active_sessions[conn] = struct{}{} // add reference to active sessions
 				cleanupWg.Add(1)
 				mutex.Unlock()
-				ip, port, found := strings.Cut(conn.RemoteAddr().String(), ":")
-				if !found {
-					fmt.Fprintf(os.Stderr, "Expected IPv4 address found: %v", conn.LocalAddr().String())
-					continue // skip non-ipv4 strings
-				}
-				default_session.clientIP = ip
-				default_session.clientPort = port
 				go controlSessionHandler(default_session, &cleanupWg, &mutex, active_sessions)
 			}
 		}
@@ -313,6 +297,8 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 		reply, err = session.StoreHandler(&args)
 	case pi.NOOP:
 		reply, err = session.NOOPHandler()
+	case pi.PASV:
+		reply, err = session.PASVHandler()
 	default:
 		reply = pi.MakeFTPReply(502, "Command not implemented")
 	}
@@ -370,29 +356,20 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
-	var dataIp string
-	var dataPort string
-	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	if session.dataIP == "" {               // use the set dataIP if provided, fallback is client
-		dataIp = session.clientIP
-	} else {
-		dataIp = session.dataIP
+	if session.dataConnListener == nil {
+		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
 	}
-	if session.dataPort == "" { // same for port, but fallback to default port
-		portNum, _ := strconv.Atoi(session.clientPort) // trust port is good
-		dataPort = fmt.Sprintf("%d", portNum-1)
-	} else {
-		dataPort = session.dataPort
+	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
 	}
-	serverPort, err := strconv.Atoi(session.serverPort)
+	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		return pi.FTPReply{}, fmt.Errorf("Invalid serverPort string: %s", session.serverPort)
+		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
 	}
+	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
 	go dataSessionHandler(
-		session.serverIp,
-		serverPort,
-		dataIp,
-		dataPort,
+		dataConn,
 		session.dataChan,
 		done,
 		pi.RETR,
@@ -402,6 +379,10 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 		session.Structure,
 		retrieveHelper,
 	)
+	// remove reference to dataListener, data session must close and new PASV
+	// command must be recv'd to create new data session
+	_ = session.dataConnListener.Close()
+	session.dataConnListener = nil
 	// block until a job status returns
 	jobStatus := <-session.dataChan
 	// failure to start data connection
@@ -416,29 +397,20 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
-	var dataIp string
-	var dataPort string
-	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	if session.dataIP == "" {               // use the set dataIP if provided, fallback is client
-		dataIp = session.clientIP
-	} else {
-		dataIp = session.dataIP
+	if session.dataConnListener == nil {
+		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
 	}
-	if session.dataPort == "" { // same for port, but fallback to default port
-		portNum, _ := strconv.Atoi(session.clientPort) // trust port is good
-		dataPort = fmt.Sprintf("%d", portNum-1)
-	} else {
-		dataPort = session.dataPort
+	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
 	}
-	serverPort, err := strconv.Atoi(session.serverPort)
+	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		return pi.FTPReply{}, fmt.Errorf("Invalid serverPort string: %s", session.serverPort)
+		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
 	}
+	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
 	go dataSessionHandler(
-		session.serverIp,
-		serverPort,
-		dataIp,
-		dataPort,
+		dataConn,
 		session.dataChan,
 		done,
 		pi.STOR,
@@ -448,6 +420,10 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		session.Structure,
 		storeHelper,
 	)
+	// remove reference to dataListener, data session must close and new PASV
+	// command must be recv'd to create new data session
+	_ = session.dataConnListener.Close()
+	session.dataConnListener = nil
 	// block until a job status returns
 	jobStatus := <-session.dataChan
 	// failure to start data connection
@@ -463,6 +439,26 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 // handle NOOP command
 func (session *controlSession) NOOPHandler() (pi.FTPReply, error) {
 	return constants.CommandOkReply, nil
+}
+
+// handle PASV command
+func (session *controlSession) PASVHandler() (pi.FTPReply, error) {
+	// create new TCP connection on eph ports
+	// NOTE: 0 port lets OS choose a free one
+	if session.dataConnListener == nil {
+		serverIP := netip.MustParseAddrPort(session.controlConn.LocalAddr().String())
+		listener, err := net.Listen("tcp4", serverIP.Addr().String()+":0")
+		if err != nil {
+			return pi.FTPReply{}, fmt.Errorf("unable to create data connection listener: %v", err)
+		}
+		session.dataConnListener = listener
+	}
+
+	// create a reply and fwd to client before waiting for them to connect
+	addr := netip.MustParseAddrPort(session.dataConnListener.Addr().String())
+	reply := pi.MakeFTPPasvReply(pi.PortArgs{Ip: addr.Addr(), Port: addr.Port()})
+
+	return reply, nil
 }
 
 // File Operation Helper Functions
@@ -486,10 +482,7 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 
 // Create a new thread for handling a data transaction (store/retr)
 func dataSessionHandler(
-	serverIp string,
-	serverPort int,
-	destIP string,
-	destPort string,
+	dataConn net.Conn,
 	dataChan chan transferJob,
 	doneChan chan bool,
 	fileOp pi.FTPTokenType,
@@ -499,27 +492,12 @@ func dataSessionHandler(
 	fileStructure pi.StructureCode,
 	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) {
-	// establish connection
-	dialer := net.Dialer{
-		Timeout: 5 * time.Second,
-		LocalAddr: &net.TCPAddr{
-			IP:   net.ParseIP(serverIp),
-			Port: serverPort - 1,
-		},
-	}
-	conn, err := dialer.Dial("tcp", destIP+":"+destPort)
-	if err != nil { // err connecting to destination
-		// send error through chan and return
-		dataChan <- transferJob{fileOp, path, pi.MakeFTPReply(425, fmt.Sprintf("actual error: %v", err))}
-		// dataChan <- transferJob{fileOp, path, constants.DataConnectionFailToOpenReply}
-		return
-	}
-	defer conn.Close()
+	defer dataConn.Close()
 
 	// check path is valid before continuing, only for RETR command
 	// since STOR creates files if they do not already exist
 	if fileOp != pi.STOR {
-		_, err = os.Stat(path)
+		_, err := os.Stat(path)
 		if errors.Is(err, fs.ErrNotExist) {
 			dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
 			return
@@ -528,7 +506,7 @@ func dataSessionHandler(
 	// setup looks good, send intermediate reply before doing the actual transfer
 	dataChan <- transferJob{fileOp, path, constants.FileStatusOkReply}
 	// run the file transfer helper function passed
-	err = dataHandlerFn(conn, path, fileType, fileMode, fileStructure)
+	err := dataHandlerFn(dataConn, path, fileType, fileMode, fileStructure)
 	if err != nil { // error occurred handling file
 		reply, err := mapFileOpsErrorToFTPReply(err)
 		if err != nil { // this error has no registered supply
