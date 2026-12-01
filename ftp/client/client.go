@@ -133,6 +133,8 @@ func (client *clientSession) SetMode(code pi.ModeCode) error {
 func (client *clientSession) SetStru(code pi.StructureCode) error {
 	common.NotImplementedError()
 	return nil
+	common.NotImplementedError()
+	return nil
 }
 
 func (client *clientSession) Retrieve(path string) error {
