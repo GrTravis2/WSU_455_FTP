@@ -303,7 +303,7 @@ func MakePayload(size int) []byte{
 
 // run-retrieve Helper
 // this will connect a fake client to the retrievehelper
-func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode) ([]byte, error) {
+func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.structure) ([]byte, error) {
 	t.Helper()
 	server, client := net.Pipe()
 	defer client.Close()
@@ -344,7 +344,7 @@ func CompareBytesHelper(t *testing.T, recieved []byte, wanted []byte, caseFail s
 func TestRetrieveHelperSmallFile(t *testing.T) {
 	testString := []byte("test line one\ntest line two\n")
 	path := TempFileHelper(t, testString)
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -355,7 +355,7 @@ func TestRetrieveHelperSmallFile(t *testing.T) {
 func TestRetrieveHelperEmptyFile(t *testing.T) {
 	testString := []byte("")
 	path := TempFileHelper(t, testString)
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -366,7 +366,7 @@ func TestRetrieveHelperEmptyFile(t *testing.T) {
 func TestRetrieveHelperBinaryFile(t *testing.T) {
 	testdata := MakePayload(300)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -377,7 +377,7 @@ func TestRetrieveHelperBinaryFile(t *testing.T) {
 func TestRetrieveHelperLargeFile(t *testing.T) {
 	testdata := MakePayload(4*1024*1024 + 133)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -387,7 +387,7 @@ func TestRetrieveHelperLargeFile(t *testing.T) {
 // Verifies that retrieving a file that does not exist will return not found and sends nothing over the connection.
 func TestRetrieveHelperMissingFile(t *testing.T){
 	path := filepath.Join(t.TempDir(), "does-not-exist.txt")
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err == nil{
 		t.Fatalf("Expected an error for a missing file, found nil")
 	}
@@ -402,7 +402,7 @@ func TestRetrieveHelperMissingFile(t *testing.T){
 // Verifies that retrieving the directory returns ERRFileNotFound and sends nothing
 func TestRetrieveHelperDirectoryPath(t *testing.T){
 	path := t.TempDir()
-	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err == nil{
 		t.Fatalf("Expected an error for a directory, found nil")
 	}

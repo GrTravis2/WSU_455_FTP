@@ -548,7 +548,7 @@ func retrieveHelper(
 	file, err := os.Open(path)
 	// if the open fails this will return a missing file and for any other it will return the errdataserver.
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist){
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission){
 			return constants.ErrFileNotFound
 		}
 		return constants.ErrDataServerIssue
