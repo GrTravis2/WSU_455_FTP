@@ -303,7 +303,7 @@ func MakePayload(size int) []byte{
 
 // run-retrieve Helper
 // this will connect a fake client to the retrievehelper
-func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.structure) ([]byte, error) {
+func RunRetrieveHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.StructureCode) ([]byte, error) {
 	t.Helper()
 	server, client := net.Pipe()
 	defer client.Close()
