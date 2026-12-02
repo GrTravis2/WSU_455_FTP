@@ -198,6 +198,7 @@ func TestNewSessionContextErrors(t *testing.T) {
 }
 
 func TestClientLogin(t *testing.T) {
+	t.Chdir(t.TempDir())
 	serverIp := "127.0.0.1"
 	serverPort := "4567"
 	// create a channel to store result of server run spawned in its own thread

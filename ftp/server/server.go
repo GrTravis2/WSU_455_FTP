@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"os"
 	"os/signal"
@@ -24,7 +25,16 @@ type controlSession struct {
 	Mode      pi.ModeCode
 	Structure pi.StructureCode
 	Done      bool
-	MockDB    map[string]string
+	MockDB    map[string]userAccount
+	account   *userAccount
+	root      *os.Root
+}
+
+type userAccount struct {
+	Password    string
+	RootDir     string
+	CanUpload   bool
+	CanDownload bool
 }
 
 func makeDefaultControlSession() controlSession {
@@ -34,12 +44,17 @@ func makeDefaultControlSession() controlSession {
 		Mode:      pi.STREAM,
 		Structure: pi.FILE,
 		Done:      false,
-		MockDB:    map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS},
+		MockDB: map[string]userAccount{constants.DEFAULT_USER: {
+			Password: constants.DEFAULT_PASS, RootDir: constants.DEFAULT_ROOT_DIR, CanUpload: true, CanDownload: true,
+		}},
 	}
 }
 
 // FTP Server Entry Point
 func Run(ctx context.Context, ipV4 string, port string) error {
+	if err := os.MkdirAll(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
+		return fmt.Errorf("Unable to initialize FTP directory: %w", err)
+	}
 	// register passed context to end on interrupt
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
@@ -58,7 +73,6 @@ func Run(ctx context.Context, ipV4 string, port string) error {
 	var mutex sync.Mutex                           // lock for modifying sessions map
 	go func() {
 		defer serverAcceptingWg.Done()
-		default_session := makeDefaultControlSession()
 
 		// serve forever until parent context ends
 		for {
@@ -72,11 +86,12 @@ func Run(ctx context.Context, ipV4 string, port string) error {
 				}
 			} else {
 				// spin off a control session thread
+				default_session := makeDefaultControlSession()
 				mutex.Lock()
 				active_sessions[conn] = struct{}{} // add reference to active sessions
 				cleanupWg.Add(1)
 				mutex.Unlock()
-				go controlSessionHandler(conn, default_session, &cleanupWg, &mutex, active_sessions)
+				go controlSessionHandler(conn, &default_session, &cleanupWg, &mutex, active_sessions)
 			}
 		}
 	}()
@@ -126,12 +141,13 @@ func handleInterpretError(err error, conn net.Conn) bool {
 
 func controlSessionHandler(
 	openConn net.Conn,
-	session controlSession,
+	session *controlSession,
 	wg *sync.WaitGroup,
 	mutex *sync.Mutex,
 	active_sessions map[net.Conn]struct{},
 ) {
 	defer wg.Done()
+	defer session.closeFileAccess()
 	defer func() {
 		openConn.Close()
 		mutex.Lock()
@@ -151,7 +167,9 @@ func controlSessionHandler(
 		common.SendReply(openConn, constants.NotLoggedInReply)
 		return
 	}
-	common.SendReply(openConn, constants.UserLoggedInReply)
+	if err := common.SendReply(openConn, constants.UserLoggedInReply); err != nil {
+		return
+	}
 
 	// read until EOF found or connection fails
 	for {
@@ -213,11 +231,13 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 	}
 	userArgs, _ := cmds[0].Args.(pi.UserArgs)
 	user := userArgs.Username
-	pass, found := session.MockDB[user]
+	_, found := session.MockDB[user]
 	if !found { // user not recognized
 		return false
 	}
-	common.SendReply(conn, constants.UsernameOkReply)
+	if err := common.SendReply(conn, constants.UsernameOkReply); err != nil {
+		return false
+	}
 	msg, err = reader.ReadString('\n')
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
@@ -234,10 +254,8 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 		return false
 	}
 	passArgs, _ := cmds[0].Args.(pi.PassArgs)
-	if pass != passArgs.Password {
-		return false
-	}
-	return true
+	reply, err := session.PassHandler(user, &passArgs)
+	return err == nil && reply.Code == constants.UserLoggedInReply.Code
 }
 
 // Command Handlers
@@ -248,11 +266,11 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 	var err error = nil
 	switch cmd.Token {
 	case pi.USER:
-		// TODO: FTP supports changing users at any time, update
-		// This switch statement to change user AND THEN look for password
+		// User changes revoke file access until reauthentication is implemented.
 		args, _ := cmd.Args.(pi.UserArgs)
 		reply, err = session.UserHandler(&args)
 	case pi.PASS:
+		session.closeFileAccess()
 		reply = pi.MakeFTPReply(530, "Login failed. PASS command must follow a USER command")
 		err = nil
 	case pi.QUIT:
@@ -290,6 +308,7 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 
 // handle USER command
 func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, error) {
+	session.closeFileAccess()
 	_, found := session.MockDB[args.Username]
 	if !found {
 		return constants.NotLoggedInReply, nil
@@ -299,11 +318,47 @@ func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, erro
 
 // handle PASS command
 func (session *controlSession) PassHandler(user string, args *pi.PassArgs) (pi.FTPReply, error) {
-	pass := session.MockDB[user]
-	if pass != args.Password {
+	session.closeFileAccess()
+	account, found := session.MockDB[user]
+	if !found || account.Password != args.Password {
 		return constants.NotLoggedInReply, nil
 	}
+	root, err := os.OpenRoot(account.RootDir)
+	if err != nil {
+		return constants.NotLoggedInReply, nil
+	}
+	session.account = &account
+	session.root = root
 	return constants.UserLoggedInReply, nil
+}
+
+func (session *controlSession) closeFileAccess() {
+	if session.root != nil {
+		session.root.Close()
+		session.root = nil
+	}
+	session.account = nil
+}
+
+func (session *controlSession) fileAccessReply(upload bool) pi.FTPReply {
+	if session.account == nil || session.root == nil || session.Done {
+		return constants.NotLoggedInReply
+	}
+	if upload && !session.account.CanUpload || !upload && !session.account.CanDownload {
+		return constants.FileUnavailableReply
+	}
+	return pi.FTPReply{}
+}
+
+// openFile checks permissions before STOR can truncate. The caller closes the file.
+func (session *controlSession) openFile(path string, upload bool) (*os.File, error) {
+	if reply := session.fileAccessReply(upload); reply.Code != 0 {
+		return nil, fs.ErrPermission
+	}
+	if upload {
+		return session.root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	}
+	return session.root.Open(path)
 }
 
 // handle QUIT command
@@ -346,11 +401,17 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(cmd *pi.RetrArgs) (pi.FTPReply, error) {
+	if reply := session.fileAccessReply(false); reply.Code != 0 {
+		return reply, nil
+	}
 	return pi.FTPReply{}, nil
 }
 
 // handle Store command
 func (session *controlSession) StoreHandler(cmd *pi.StorArgs) (pi.FTPReply, error) {
+	if reply := session.fileAccessReply(true); reply.Code != 0 {
+		return reply, nil
+	}
 	return pi.FTPReply{}, nil
 }
 

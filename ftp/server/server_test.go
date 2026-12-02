@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -21,7 +22,7 @@ func startControlSession(t *testing.T, conn net.Conn, session controlSession) fu
 	var mutex sync.Mutex
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go controlSessionHandler(conn, session, &wg, &mutex, active_sessions)
+	go controlSessionHandler(conn, &session, &wg, &mutex, active_sessions)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -33,6 +34,9 @@ func startControlSession(t *testing.T, conn net.Conn, session controlSession) fu
 		case <-done:
 		case <-time.After(3 * time.Second):
 			t.Fatal("control session did not finish")
+		}
+		if session.root != nil || session.account != nil {
+			t.Fatal("terminated session retained file access")
 		}
 		mutex.Lock()
 		defer mutex.Unlock()
@@ -59,6 +63,10 @@ func readControlReply(t *testing.T, reader *bufio.Reader, expected string, caseN
 }
 
 func TestControlSessionLifecycle(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
@@ -184,6 +192,10 @@ func TestControlSessionFailedWrite(t *testing.T) {
 }
 
 func TestControlSessionErrorRecovery(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
@@ -248,8 +260,8 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		{"STRU", "501 Syntax error in parameters or arguments\r\n", "STRU"},
 		{"STRU F extra", "501 Syntax error in parameters or arguments\r\n", "STRU F extra"},
 		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
-		{"RETR report.txt", "502 Command not implemented\r\n", "not impl"},
-		{"STOR report.txt", "502 Command not implemented\r\n", "not impl"},
+		{"RETR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
+		{"STOR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
 	}
 	for _, tc := range testCases {
 		// the next command must work even when both arrive in one write
@@ -306,7 +318,8 @@ func TestTypeHandler(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.caseName, func(t *testing.T) {
-			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			session := makeDefaultControlSession()
+			session.Path, session.Type = "/files", pi.IMAGE
 			if tc.code == 200 && tc.expected == pi.IMAGE {
 				session.Type = pi.ASCII
 			}
@@ -321,7 +334,7 @@ func TestTypeHandler(t *testing.T) {
 				session.Path != expected.Path || session.Type != expected.Type ||
 				session.Mode != expected.Mode || session.Structure != expected.Structure ||
 				session.Done != expected.Done || len(session.MockDB) != 1 ||
-				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				session.MockDB[constants.DEFAULT_USER].Password != constants.DEFAULT_PASS {
 				t.Fatalf("unexpected TYPE result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
 			}
 		})
@@ -341,7 +354,8 @@ func TestModeHandler(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.caseName, func(t *testing.T) {
-			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			session := makeDefaultControlSession()
+			session.Path, session.Type = "/files", pi.IMAGE
 			if tc.code == 200 {
 				session.Mode = pi.BLOCK
 			}
@@ -356,7 +370,7 @@ func TestModeHandler(t *testing.T) {
 				session.Path != expected.Path || session.Type != expected.Type ||
 				session.Mode != expected.Mode || session.Structure != expected.Structure ||
 				session.Done != expected.Done || len(session.MockDB) != 1 ||
-				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				session.MockDB[constants.DEFAULT_USER].Password != constants.DEFAULT_PASS {
 				t.Fatalf("unexpected MODE result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
 			}
 		})
@@ -376,7 +390,8 @@ func TestStructureHandler(t *testing.T) {
 	}
 	for _, tc := range testCases {
 		t.Run(tc.caseName, func(t *testing.T) {
-			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			session := makeDefaultControlSession()
+			session.Path, session.Type = "/files", pi.IMAGE
 			if tc.code == 200 {
 				session.Structure = pi.RECORD
 			}
@@ -391,7 +406,7 @@ func TestStructureHandler(t *testing.T) {
 				session.Path != expected.Path || session.Type != expected.Type ||
 				session.Mode != expected.Mode || session.Structure != expected.Structure ||
 				session.Done != expected.Done || len(session.MockDB) != 1 ||
-				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				session.MockDB[constants.DEFAULT_USER].Password != constants.DEFAULT_PASS {
 				t.Fatalf("unexpected STRU result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
 			}
 		})
