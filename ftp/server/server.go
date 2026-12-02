@@ -551,9 +551,9 @@ func retrieveHelper(
 	fileStructure pi.StructureCode,
 ) error {
 	// reject unsupported types before touching the disk:
-	// ASCII, IMAGE and LOCAL are handled, anything else (EBCDIC) is not
+	// ASCII, IMAGE and LOCAL, EBCDIC are handled, anything else is not
 	switch fileType {
-	case pi.ASCII, pi.IMAGE, pi.LOCAL:
+	case pi.ASCII, pi.IMAGE, pi.LOCAL, pi.EBCDIC:
 	default:
 		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
 	}
@@ -580,9 +580,9 @@ func retrieveHelper(
 		return constants.ErrFileNotFound
 	}
 
-	buf := make([]byte, 32*1024)         // holds each chunk read from the file
-	out := make([]byte, 0, 2*len(buf))   // converted chunk; worst case every byte is an LF that gains a CR
-	lastCR := false                      // true when the last byte output was a CR (ASCII only)
+	buf := make([]byte, 32*1024)       // holds each chunk read from the file
+	out := make([]byte, 0, 2*len(buf)) // converted chunk; worst case every byte is an LF that gains a CR
+	lastCR := false                    // true when the last byte output was a CR (ASCII only)
 
 	for {
 		// Read can return data AND an error together, so handle the bytes first
@@ -639,11 +639,11 @@ func storeHelper(
 ) error {
 	// check the type BEFORE opening: O_TRUNC empties an existing file the
 	// moment the open succeeds, so an unsupported type must not reach it.
-	// ASCII, IMAGE and LOCAL are handled; anything else (EBCDIC) is rejected.
-	switch fileType{
-		case pi.ASCII, pi.IMAGE, pi.LOCAL:
-		default:
-			return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)		
+	// ASCII, IMAGE and LOCAL, EBCDIC are handled; anything is rejected.
+	switch fileType {
+	case pi.ASCII, pi.IMAGE, pi.LOCAL, pi.EBCDIC:
+	default:
+		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
 	}
 
 	// create the file if missing, open write-only, and truncate any old
@@ -652,7 +652,7 @@ func storeHelper(
 	// a missing directory or a permission problem maps to ErrFileNotFound,
 	// any other open failure maps to ErrDataServerIssue
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission){
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 			return constants.ErrFileNotFound
 		}
 		return constants.ErrDataServerIssue
@@ -660,17 +660,16 @@ func storeHelper(
 	// close the file on every exit path. A failed close on a write can mean
 	// data never reached disk, so if nothing else has failed, report it by
 	// setting the named return value err.
-	defer func(){
+	defer func() {
 		if cerr := file.Close(); cerr != nil && err == nil {
 			err = constants.ErrDataServerIssue
 		}
 	}()
 
-	buf := make([]byte, 32*1024) // holds each chunk read from the connection
-	out := make([]byte, 0, len(buf) + 1) // holds the converted chunk (ASCII only)
-	pendingCR := false // true when the last byte seen was a CR that
+	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
+	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
+	pendingCR := false                 // true when the last byte seen was a CR that
 	// may be half of a CRLF pair (ASCII only)
-
 
 	for {
 		// renew the read deadline before every read, so only an uploader
@@ -714,7 +713,7 @@ func storeHelper(
 
 		// io.EOF means the sender closed the connection: in stream mode
 		// that is how the end of the file is signalled, so the upload is done
-		if readErr == io.EOF{
+		if readErr == io.EOF {
 			break
 		}
 		// any other read error (reset, timeout) is a network failure
