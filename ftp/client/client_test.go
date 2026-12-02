@@ -328,7 +328,7 @@ func TestClientRetrieve(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s case: setup store failed: %v", tc.caseName, err)
 		}
-		err = client.Retrieve(tc.fileName)
+		err = client.Retrieve(temp.Name())
 		if err != nil {
 			t.Fatalf("%s case: Retrieve failed: %v", tc.caseName, err)
 		}
