@@ -580,71 +580,94 @@ func storeHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
+	// check the type BEFORE opening: O_TRUNC empties an existing file the
+	// moment the open succeeds, so an unsupported type must not reach it.
+	// ASCII, IMAGE and LOCAL are handled; anything else (EBCDIC) is rejected.
 	switch fileType{
 		case pi.ASCII, pi.IMAGE, pi.LOCAL:
 		default:
 			return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)		
 	}
 
+	// create the file if missing, open write-only, and truncate any old
+	// contents so a shorter upload leaves no leftover bytes
 	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	// if the open fails this will return a missing file and for any other it will return the errdataserver.
+	// a missing directory or a permission problem maps to ErrFileNotFound,
+	// any other open failure maps to ErrDataServerIssue
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission){
 			return constants.ErrFileNotFound
 		}
 		return constants.ErrDataServerIssue
 	}
-	// closes the file.
+	// close the file on every exit path. A failed close on a write can mean
+	// data never reached disk, so if nothing else has failed, report it by
+	// setting the named return value err.
 	defer func(){
 		if cerr := file.Close(); cerr != nil && err == nil {
 			err = constants.ErrDataServerIssue
 		}
 	}()
 
-	buf := make([]byte, 32*1024) // 32KB buffer
-	out := make([]byte, 0, len(buf) + 1)
-	pendingCR := false // ASCII only
+	buf := make([]byte, 32*1024) // holds each chunk read from the connection
+	out := make([]byte, 0, len(buf) + 1) // holds the converted chunk (ASCII only)
+	pendingCR := false // true when the last byte seen was a CR that
+	// may be half of a CRLF pair (ASCII only)
+
 
 	for {
+		// renew the read deadline before every read, so only an uploader
+		// that stops sending times out, not a long upload
 		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil {
 			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
 		}
+		// Read can return data AND an error in the same call, so the bytes
+		// are handled first and the error is checked after
 		n, readErr := conn.Read(buf)
-		chunk := buf[:n]
+		chunk := buf[:n] // only the bytes actually read
 
 		if fileType == pi.ASCII {
-			out = out[:0] // reset output buffer
+			out = out[:0] // reuse the output buffer, starting empty
 			for _, b := range chunk {
+				// the previous byte was a CR: drop it if this byte is the LF
+				// that completes CRLF, otherwise it was a lone CR, so keep it
 				if pendingCR {
 					pendingCR = false
 					if b != '\n' {
 						out = append(out, '\r')
 					}
 				}
+				// hold a CR back until the next byte shows what it belongs to
+				// (the next byte may be in the next chunk)
 				if b == '\r' {
 					pendingCR = true
 					continue
 				}
 				out = append(out, b)
 			}
-			chunk = out
+			chunk = out // write the converted bytes instead of the raw ones
 		}
-
+		// write whatever this pass produced; a write failure is a disk
+		// problem, not a network problem
 		if len(chunk) > 0 {
 			if _, writeErr := file.Write(chunk); writeErr != nil {
 				return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
 			}
 		}
 
+		// io.EOF means the sender closed the connection: in stream mode
+		// that is how the end of the file is signalled, so the upload is done
 		if readErr == io.EOF{
 			break
 		}
+		// any other read error (reset, timeout) is a network failure
 		if readErr != nil {
 			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
 		}
 
 	}
-
+	// the stream ended while a CR was still being held back, so it was never
+	// followed by an LF; write it out instead of dropping it
 	if pendingCR {
 		if _, writeErr := file.Write([]byte{'\r'}); writeErr != nil {
 			return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
