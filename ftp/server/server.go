@@ -581,7 +581,7 @@ func storeHelper(
 	fileStructure pi.StructureCode,
 ) error {
 	switch fileType{
-		case pi.ASCII, pi.Image, pi.LOCAL:
+		case pi.ASCII, pi.IMAGE, pi.LOCAL:
 		default:
 			return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)		
 	}
