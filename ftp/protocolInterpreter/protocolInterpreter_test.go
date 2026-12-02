@@ -2,6 +2,7 @@ package protocolinterpreter
 
 import (
 	"errors"
+	"net/netip"
 	"slices"
 	"testing"
 	nvtascii "wsu455ftp/telnet/nvt-ascii"
@@ -102,6 +103,7 @@ func TestInterpretErrorClassification(t *testing.T) {
 		{"QUIT extra\r\n", ErrInvalidArguments},
 		{"NOOP \r\n", ErrInvalidArguments},
 		{"QUIT \r\n", ErrInvalidArguments},
+		{"PASV \r\n", ErrInvalidArguments},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.input, func(t *testing.T) {
@@ -186,6 +188,7 @@ func TestInterpret(t *testing.T) {
 		{"STOR ~/Downloads/cool_file\r\n", []FTPCommand{MakeStorCmd("~/Downloads/cool_file")}, "STOR basic"},
 		{"UsEr GAVIN\r\n", []FTPCommand{MakeUserCmd("GAVIN")}, "Normalize command case"},
 		{"NOOP\r\n", []FTPCommand{MakeNOOPCmd()}, "NOOP basic"},
+		{"PASV\r\n", []FTPCommand{MakePASVCmd()}, "PASV basic"},
 
 		// More complicated strings to parse
 		{
@@ -274,6 +277,7 @@ func TestFTPReplyToString(t *testing.T) {
 		{MakeFTPReply(500, "Syntax error, command unrecognized"), "500 Syntax error, command unrecognized\r\n", "500 error"},
 		{MakeFTPReply(501, "Syntax error in parameters or arguments"), "501 Syntax error in parameters or arguments\r\n", "501 error"},
 		{MakeFTPReply(502, "Command not implemented"), "502 Command not implemented\r\n", "502 error"},
+		{MakeFTPPasvReply(PortArgs{netip.MustParseAddr("127.0.0.1"), 0x08ff}), "227 Entering Passive Mode (127,0,0,1,8,255)\r\n", "Passive mode reply"},
 	}
 
 	for _, tc := range testCases {
@@ -301,6 +305,7 @@ func TestFTPReplyParse(t *testing.T) {
 	}{
 		{"220 Service ready", MakeFTPReply(220, "Service ready"), "basic Case"},
 		{"221 Service closing control connection", MakeFTPReply(221, "Service closing control connection"), "long text"},
+		{"227 Entering Passive Mode (127,0,0,1,8,255)", MakeFTPPasvReply(PortArgs{netip.MustParseAddr("127.0.0.1"), 0x08ff}), "basic PASV reply"},
 	}
 
 	for _, tc := range testCases {
@@ -311,6 +316,47 @@ func TestFTPReplyParse(t *testing.T) {
 
 		if actual != tc.expected {
 			t.Fatalf("%s case: found %s, expected %s", tc.caseName, actual.String(), tc.expected.String())
+		}
+	}
+}
+
+func TestFTPPasvReplyParse(t *testing.T) {
+	var testCases = []struct {
+		input    FTPReply
+		expected PortArgs
+		caseName string
+	}{
+		{MakeFTPPasvReply(PortArgs{netip.MustParseAddr("127.0.0.1"), 0x08ff}), PortArgs{netip.MustParseAddr("127.0.0.1"), 0x08ff}, "basic PASV reply"},
+	}
+
+	for _, tc := range testCases {
+		actual, err := ParseFTPPasvReply(tc.input)
+		if err != nil {
+			t.Fatalf("%s case: error parsing input %s", tc.caseName, tc.input)
+		}
+
+		if actual != tc.expected {
+			t.Fatalf("%s case: found %s, expected %s", tc.caseName, actual.String(), tc.expected.String())
+		}
+	}
+}
+
+func TestFTPPasvReplyParseErrorCases(t *testing.T) {
+	var testCases = []struct {
+		input    string
+		caseName string
+	}{
+		{"227 Entering Passive Mode 127,0,0,1,8,255", "PASV reply no parens"},
+		{"227 Entering Passive Mode 127.0.0.1:2303", "PASV reply no parens"},
+		{"227 Entering Passive Mode 0,127,0,0,1,8,255", "PASV reply invalid IPv4"},
+		{"227 Entering Passive Mode 2001,0db8,85a3,0000,0000,8a2e,0370,7334,8,255", "PASV reply has IPv6"},
+	}
+
+	for _, tc := range testCases {
+		reply, err := ParseFTPReply(tc.input)
+		_, err = ParseFTPPasvReply(reply)
+		if err == nil {
+			t.Fatalf("%s case: expected error parsing input %s, but it worked", tc.caseName, tc.input)
 		}
 	}
 }

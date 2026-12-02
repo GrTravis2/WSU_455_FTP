@@ -4,10 +4,10 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
-	"strconv"
 	"time"
 
 	"wsu455ftp/ftp/common"
@@ -23,24 +23,29 @@ type clientSession struct {
 	serverPort string
 	openConn   net.Conn
 	reader     bufio.Reader
+	Type       pi.TypeCode
+	Mode       pi.ModeCode
+	Structure  pi.StructureCode
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
+var ErrCommandRejected = errors.New("FTP command rejected")
 
 // Create and authenticate a new client session
-func NewSession(user string, pass string, serverIP string, serverPort string) (clientSession, error) {
-	conn, err := net.DialTimeout("tcp", serverIP+":"+serverPort, time.Second*5)
+func NewSession(user string, pass string, ipV4 string, port string) (clientSession, error) {
+	return NewSessionContext(context.Background(), user, pass, ipV4, port)
+}
+
+// Create and authenticate a session that can be interrupted during login.
+func NewSessionContext(ctx context.Context, user string, pass string, ipV4 string, port string) (clientSession, error) {
+	dialer := net.Dialer{Timeout: time.Second * 5}
+	conn, err := dialer.DialContext(ctx, "tcp", ipV4+":"+port)
 	if err != nil {
-		return clientSession{}, fmt.Errorf("unable to establish connection: %v", err)
+		return clientSession{}, fmt.Errorf("unable to establish connection: %w", err)
 	}
-	client := clientSession{
-		username:   user,
-		password:   pass,
-		serverIp:   serverIP,
-		serverPort: serverPort,
-		openConn:   conn,
-		reader:     *bufio.NewReader(conn),
-	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	client := clientSession{username: user, password: pass, openConn: conn, reader: *bufio.NewReader(conn)}
 	// check server is available, it always sends a reply when initiating a connection!
 	reply, err := common.WaitForReply(client.openConn, &client.reader)
 	if err != nil {
@@ -78,14 +83,13 @@ func (client *clientSession) sendCmd(cmd pi.FTPCommand) (pi.FTPReply, error) {
 }
 
 func (client *clientSession) login() error {
-
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakeUserCmd(client.username))
 	if err != nil {
 		return err
 	}
-	if reply != constants.UsernameOkReply {
+	if reply.Code != constants.UsernameOkReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	// username good, finish login by sending password
@@ -93,7 +97,7 @@ func (client *clientSession) login() error {
 	if err != nil {
 		return err
 	}
-	if reply != constants.UserLoggedInReply {
+	if reply.Code != constants.UserLoggedInReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	return nil
@@ -105,10 +109,14 @@ func (client *clientSession) Quit() error {
 	if err != nil {
 		return err
 	}
-	if reply != constants.QuitConnectionReply {
+	if reply.Code != constants.QuitConnectionReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	return nil
+}
+
+func (client *clientSession) Close() error {
+	return client.openConn.Close()
 }
 
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
@@ -117,50 +125,148 @@ func (client *clientSession) SetPort(ipV4 string, port uint16) error {
 }
 
 func (client *clientSession) SetType(typeCode pi.TypeCode, formatCode pi.FormatCode, byteSize uint8) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeTypeCmd(typeCode, formatCode, byteSize))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
 func (client *clientSession) SetMode(code pi.ModeCode) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeModeCmd(code))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
 func (client *clientSession) SetStru(code pi.StructureCode) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeStruCmd(code))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
 func (client *clientSession) Retrieve(path string) error {
-	reply, err := client.sendCmd(pi.MakeRetrCmd(path))
+	// establish connection to FTP server
+	// start with sending username and checking reply
+	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
 	}
-	// if server port is invalid, should get caught at login -> dont check :)
-	dataPort, _ := strconv.Atoi(client.serverPort)
-	// retr sets up data connection from server, listen and accept
-	listener, err := net.Listen("tcp", client.serverIp+":"+fmt.Sprintf("%d", dataPort-1))
-	if err != nil { // error setting up listener
-		return fmt.Errorf("Unable to open TCP listener: %v", err)
+	dataPortInfo, err := pi.ParseFTPPasvReply(reply)
+	if err != nil {
+		return err
 	}
-	defer listener.Close()
-	switch reply.Code {
-	case constants.FileTransferSuccessfulReply.Code:
-		return nil
-	default:
-		return fmt.Errorf("Retrieve command unsuccesful: %s", reply.String())
+	addr := net.JoinHostPort(dataPortInfo.Ip.String(), fmt.Sprintf("%d", dataPortInfo.Port))
+	dataConn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("unable to connect to server: %v", err)
 	}
+
+	return fileOperationHelper(
+		client,
+		dataConn,
+		path,
+		pi.MakeRetrCmd(path),
+		retrieveHelper,
+	)
 }
 
 func (client *clientSession) Store(path string) error {
-	reply, err := client.sendCmd(pi.MakeStorCmd(path))
+	// establish connection to FTP server
+	// start with sending username and checking reply
+	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
 	}
-	switch reply.Code {
-	case constants.FileTransferSuccessfulReply.Code:
-		return nil
-	default:
-		return fmt.Errorf("Store command unsuccessful: %s", reply.String())
+	dataPortInfo, err := pi.ParseFTPPasvReply(reply)
+	if err != nil {
+		return err
 	}
+	addr := net.JoinHostPort(dataPortInfo.Ip.String(), fmt.Sprintf("%d", dataPortInfo.Port))
+	dataConn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
+	if err != nil {
+		return fmt.Errorf("unable to connect to server: %v", err)
+	}
+
+	return fileOperationHelper(
+		client,
+		dataConn,
+		path,
+		pi.MakeStorCmd(path),
+		storeHelper,
+	)
+}
+
+func fileOperationHelper(
+	client *clientSession,
+	dataConn net.Conn,
+	path string,
+	cmd pi.FTPCommand,
+	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+) error {
+	// defer close in case of early return, its ok to close twice after handler called
+	// net.Conn.Close() does not panic if already closed :)
+	defer dataConn.Close()
+	// send command and catch responses
+	reply, err := client.sendCmd(cmd)
+	if err != nil {
+		return err
+	}
+	// check if data transfer started
+	if reply.Code != constants.FileStatusOkReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
+	}
+	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
+	if err != nil { // error in retrieve file operation
+		return fmt.Errorf("File operation failed failed: %v", reply.String())
+	}
+	dataConn.Close() // close connection to trigger server reply
+	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	if reply.Code != constants.FileTransferSuccessfulReply.Code {
+		return fmt.Errorf("File operation failed: %v", reply.String())
+	}
+	return nil
+}
+
+func retrieveHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// common.NotImplementedError()
+	return nil
+}
+
+func storeHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// common.NotImplementedError()
+	return nil
 }
