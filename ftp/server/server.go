@@ -545,29 +545,83 @@ func retrieveHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
+	// reject unsupported types before touching the disk:
+	// ASCII, IMAGE and LOCAL are handled, anything else (EBCDIC) is not
+	switch fileType {
+	case pi.ASCII, pi.IMAGE, pi.LOCAL:
+	default:
+		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
+	}
+
 	file, err := os.Open(path)
-	// if the open fails this will return a missing file and for any other it will return the errdataserver.
+	// a missing file or a permission problem maps to ErrFileNotFound,
+	// any other open failure maps to ErrDataServerIssue
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission){
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
 			return constants.ErrFileNotFound
 		}
 		return constants.ErrDataServerIssue
 	}
-	info, err := file.Stat()
-	// closes the file.
+	// close on every exit path (read-only, so the close error can't lose data)
 	defer file.Close()
-	// if the lookup fails the helper won't be able to continue so it raises an error.
+
+	info, err := file.Stat()
+	// without file info the helper can't continue
 	if err != nil {
 		return constants.ErrDataServerIssue
 	}
-	// checks to make sure there is a file, if there isnt one it will return errfilenotfound.
+	// a directory is not a retrievable file
 	if info.IsDir() {
 		return constants.ErrFileNotFound
 	}
-	_, err = io.Copy(conn, file)
-	if err != nil {
-		return constants.ErrDataConnectionClosed
+
+	buf := make([]byte, 32*1024)         // holds each chunk read from the file
+	out := make([]byte, 0, 2*len(buf))   // converted chunk; worst case every byte is an LF that gains a CR
+	lastCR := false                      // true when the last byte output was a CR (ASCII only)
+
+	for {
+		// Read can return data AND an error together, so handle the bytes first
+		n, readErr := file.Read(buf)
+		chunk := buf[:n]
+
+		if fileType == pi.ASCII {
+			out = out[:0] // reuse the output buffer, starting empty
+			for _, b := range chunk {
+				// a bare LF gets a CR in front; an LF already preceded by a CR
+				// is left alone so CRLF never becomes CRCRLF
+				if b == '\n' && !lastCR {
+					out = append(out, '\r')
+				}
+				out = append(out, b)
+				// lastCR lives outside the loop, so a CR at the end of one
+				// chunk is still remembered when the LF starts the next
+				lastCR = b == '\r'
+			}
+			chunk = out // send the converted bytes instead of the raw ones
+		}
+
+		if len(chunk) > 0 {
+			// renew the write deadline before every write, so only a peer that
+			// stops reading times out, not a long transfer
+			if derr := conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); derr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, derr)
+			}
+			// a write failure or timeout is a network problem
+			if _, writeErr := conn.Write(chunk); writeErr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, writeErr)
+			}
+		}
+
+		// io.EOF means the whole file was sent
+		if readErr == io.EOF {
+			break
+		}
+		// any other read error is a disk problem, not a network problem
+		if readErr != nil {
+			return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, readErr)
+		}
 	}
+
 	return nil
 }
 
