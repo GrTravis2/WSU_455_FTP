@@ -202,6 +202,9 @@ func controlSessionHandler(
 		for _, c := range cmds {
 			reply, err := session.RouteHandler(&c)
 			if err != nil { // handle err during cmd handling
+				if reply != (pi.FTPReply{}) { // if there is a reply attached send it
+					common.SendReply(session.controlConn, reply)
+				}
 				fmt.Fprintf(os.Stderr, "Failed to handle command %v: %v", c.Token, err)
 				return
 			}
@@ -372,7 +375,8 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
 	if session.dataConnListener == nil {
-		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
 	}
 	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
 	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -380,7 +384,8 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 	}
 	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
 	go dataSessionHandler(
@@ -413,7 +418,8 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
 	if session.dataConnListener == nil {
-		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
 	}
 	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
 	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
@@ -423,7 +429,8 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 	if err != nil {
 		session.dataConnListener.Close()
 		session.dataConnListener = nil
-		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
 	go dataSessionHandler(
