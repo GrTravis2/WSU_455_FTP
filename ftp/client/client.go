@@ -4,6 +4,7 @@ package client
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"net"
@@ -28,24 +29,23 @@ type clientSession struct {
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
+var ErrCommandRejected = errors.New("FTP command rejected")
 
 // Create and authenticate a new client session
-func NewSession(user string, pass string, serverIP string, serverPort string) (clientSession, error) {
-	conn, err := net.DialTimeout("tcp", serverIP+":"+serverPort, time.Second*5)
+func NewSession(user string, pass string, ipV4 string, port string) (clientSession, error) {
+	return NewSessionContext(context.Background(), user, pass, ipV4, port)
+}
+
+// Create and authenticate a session that can be interrupted during login.
+func NewSessionContext(ctx context.Context, user string, pass string, ipV4 string, port string) (clientSession, error) {
+	dialer := net.Dialer{Timeout: time.Second * 5}
+	conn, err := dialer.DialContext(ctx, "tcp", ipV4+":"+port)
 	if err != nil {
-		return clientSession{}, fmt.Errorf("unable to establish connection: %v", err)
+		return clientSession{}, fmt.Errorf("unable to establish connection: %w", err)
 	}
-	client := clientSession{
-		username:   user,
-		password:   pass,
-		serverIp:   serverIP,
-		serverPort: serverPort,
-		openConn:   conn,
-		reader:     *bufio.NewReader(conn),
-		Type:       pi.ASCII,
-		Mode:       pi.STREAM,
-		Structure:  pi.FILE,
-	}
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	client := clientSession{username: user, password: pass, openConn: conn, reader: *bufio.NewReader(conn)}
 	// check server is available, it always sends a reply when initiating a connection!
 	reply, err := common.WaitForReply(client.openConn, &client.reader)
 	if err != nil {
@@ -115,23 +115,54 @@ func (client *clientSession) Quit() error {
 	return nil
 }
 
+func (client *clientSession) Close() error {
+	return client.openConn.Close()
+}
+
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
 	common.NotImplementedError()
 	return nil
 }
 
 func (client *clientSession) SetType(typeCode pi.TypeCode, formatCode pi.FormatCode, byteSize uint8) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeTypeCmd(typeCode, formatCode, byteSize))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
 func (client *clientSession) SetMode(code pi.ModeCode) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeModeCmd(code))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
 func (client *clientSession) SetStru(code pi.StructureCode) error {
-	common.NotImplementedError()
+	reply, err := client.sendCmd(pi.MakeStruCmd(code))
+	if err != nil {
+		return err
+	}
+	if reply.Code >= 400 && reply.Code < 600 {
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		return fmt.Errorf("unexpected server reply: %s", reply.String())
+	}
 	return nil
 }
 
