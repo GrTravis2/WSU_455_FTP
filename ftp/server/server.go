@@ -154,6 +154,9 @@ func controlSessionHandler(
 	defer wg.Done()
 	defer func() {
 		session.controlConn.Close()
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+		}
 		mutex.Lock()
 		delete(active_sessions, session.controlConn)
 		mutex.Unlock()
@@ -381,7 +384,7 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
-	_ = session.dataConnListener.Close()
+	session.dataConnListener.Close()
 	session.dataConnListener = nil
 	// block until a job status returns
 	jobStatus := <-session.dataChan
@@ -406,6 +409,8 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 	}
 	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
 		return pi.FTPReply{}, constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
@@ -422,7 +427,7 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
-	_ = session.dataConnListener.Close()
+	session.dataConnListener.Close()
 	session.dataConnListener = nil
 	// block until a job status returns
 	jobStatus := <-session.dataChan

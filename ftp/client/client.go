@@ -89,7 +89,7 @@ func (client *clientSession) login() error {
 	if err != nil {
 		return err
 	}
-	if reply != constants.UsernameOkReply {
+	if reply.Code != constants.UsernameOkReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	// username good, finish login by sending password
@@ -97,7 +97,7 @@ func (client *clientSession) login() error {
 	if err != nil {
 		return err
 	}
-	if reply != constants.UserLoggedInReply {
+	if reply.Code != constants.UserLoggedInReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	return nil
@@ -109,7 +109,7 @@ func (client *clientSession) Quit() error {
 	if err != nil {
 		return err
 	}
-	if reply != constants.QuitConnectionReply {
+	if reply.Code != constants.QuitConnectionReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
 	return nil
@@ -133,8 +133,6 @@ func (client *clientSession) SetMode(code pi.ModeCode) error {
 func (client *clientSession) SetStru(code pi.StructureCode) error {
 	common.NotImplementedError()
 	return nil
-	common.NotImplementedError()
-	return nil
 }
 
 func (client *clientSession) Retrieve(path string) error {
@@ -145,6 +143,9 @@ func (client *clientSession) Retrieve(path string) error {
 		return err
 	}
 	dataPortInfo, err := pi.ParseFTPPasvReply(reply)
+	if err != nil {
+		return err
+	}
 	addr := net.JoinHostPort(dataPortInfo.Ip.String(), fmt.Sprintf("%d", dataPortInfo.Port))
 	dataConn, err := net.DialTimeout("tcp4", addr, 5*time.Second)
 	if err != nil {
@@ -193,6 +194,9 @@ func fileOperationHelper(
 	cmd pi.FTPCommand,
 	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
+	// defer close in case of early return, its ok to close twice after handler called
+	// net.Conn.Close() does not panic if already closed :)
+	defer dataConn.Close()
 	// send command and catch responses
 	reply, err := client.sendCmd(cmd)
 	if err != nil {
@@ -202,11 +206,11 @@ func fileOperationHelper(
 	if reply.Code != constants.FileStatusOkReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
-	defer dataConn.Close()
 	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
 	if err != nil { // error in retrieve file operation
 		return fmt.Errorf("File operation failed failed: %v", reply.String())
 	}
+	dataConn.Close() // close connection to trigger server reply
 	reply, err = common.WaitForReply(client.openConn, &client.reader)
 	if reply.Code != constants.FileTransferSuccessfulReply.Code {
 		return fmt.Errorf("File operation failed: %v", reply.String())
