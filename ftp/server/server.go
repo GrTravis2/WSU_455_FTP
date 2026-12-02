@@ -553,9 +553,10 @@ func retrieveHelper(
 		}
 		return constants.ErrDataServerIssue
 	}
-	info, err := file.Stat()
 	// closes the file.
 	defer file.Close()
+
+	info, err := file.Stat()
 	// if the lookup fails the helper won't be able to continue so it raises an error.
 	if err != nil {
 		return constants.ErrDataServerIssue
@@ -565,6 +566,7 @@ func retrieveHelper(
 		return constants.ErrFileNotFound
 	}
 	_, err = io.Copy(conn, file)
+	
 	if err != nil {
 		return constants.ErrDataConnectionClosed
 	}
@@ -578,6 +580,76 @@ func storeHelper(
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	common.NotImplementedError()
+	switch fileType{
+		case pi.ASCII, pi.Image, pi.LOCAL:
+		default:
+			return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)		
+	}
+
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	// if the open fails this will return a missing file and for any other it will return the errdataserver.
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission){
+			return constants.ErrFileNotFound
+		}
+		return constants.ErrDataServerIssue
+	}
+	// closes the file.
+	defer func(){
+		if cerr := file.Close(); cerr != nil && err == nil {
+			err = constants.ErrDataServerIssue
+		}
+	}()
+
+	buf := make([]byte, 32*1024) // 32KB buffer
+	out := make([]byte, 0, len(buf) + 1)
+	pendingCR := false // ASCII only
+
+	for {
+		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil {
+			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
+		}
+		n, readErr := conn.Read(buf)
+		chunk := buf[:n]
+
+		if fileType == pi.ASCII {
+			out = out[:0] // reset output buffer
+			for _, b := range chunk {
+				if pendingCR {
+					pendingCR = false
+					if b != '\n' {
+						out = append(out, '\r')
+					}
+				}
+				if b == '\r' {
+					pendingCR = true
+					continue
+				}
+				out = append(out, b)
+			}
+			chunk = out
+		}
+
+		if len(chunk) > 0 {
+			if _, writeErr := file.Write(chunk); writeErr != nil {
+				return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+			}
+		}
+
+		if readErr == io.EOF{
+			break
+		}
+		if readErr != nil {
+			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
+		}
+
+	}
+
+	if pendingCR {
+		if _, writeErr := file.Write([]byte{'\r'}); writeErr != nil {
+			return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+		}
+	}
+
 	return nil
 }
