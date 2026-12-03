@@ -580,7 +580,7 @@ func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructu
 				return
 			}
 		}
-	}
+	}()
 	helpErr := storeHelper(server, path, fileType, pi.STREAM, fileStructure)
 	server.Close()
 	<- endChannel
