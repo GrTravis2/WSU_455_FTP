@@ -617,7 +617,33 @@ func TestStoreHelperEmptyFile(t *testing.T) {
 	}
 }
 //Binary file(WIP)
+func TestStoreHelperBinaryFile(t *testing.T) {
+    testdata := MakePayload(300)
+    path := filepath.Join(t.TempDir(), "test.txt")
+    err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testdata)
+    if err != nil {
+        t.Fatalf("StoreHelper returned an error: %v", err)
+    }
+    data, readErr := os.ReadFile(path)
+    if readErr != nil {
+        t.Fatalf("Stored file could not be read:%v ", readErr)
+    }
+    CompareBytesHelper(t, data, testdata, "binary file")
+}
 //ASCII file(WIP)
+// func TestStoreHelperASCIIFile(t *testing.T) {
+//     testdata := []byte("test line one\ntest line two\n")
+//     path := filepath.Join(t.TempDir(), "test.txt")
+//     err := RunStoreHelper(t, path, pi.ASCII, pi.FILE, testdata)
+//     if err != nil {
+//         t.Fatalf("StoreHelper returned an error: %v", err)
+//     }
+//     data, readErr := os.ReadFile(path)
+//     if readErr != nil {
+//         t.Fatalf("Stored file could not be read:%v ", readErr)
+//     }
+//     CompareBytesHelper(t, data, testdata, "ASCII file")
+// }
 //Large file(WIP)
 //Overwrite existing file(WIP)
 //Invalid destination(WIP)
