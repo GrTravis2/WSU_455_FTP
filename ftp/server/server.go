@@ -581,7 +581,7 @@ func retrieveHelper(
 	}
 
 	buf := make([]byte, 32*1024)       // holds each chunk read from the file
-	out := make([]byte, 0, 2*len(buf)) // converted chunk; worst case every byte is an LF that gains a CR
+	out := make([]byte, 0, 2*len(buf)+2) // converted chunk; worst case every byte is an LF that gains a CR
 	lastCR := false                    // true when the last byte output was a CR (ASCII only)
 
 	for {
@@ -657,25 +657,18 @@ func storeHelper(
 		}
 		return constants.ErrDataServerIssue
 	}
-	// close the file on every exit path. A failed close on a write can mean
-	// data never reached disk, so if nothing else has failed, report it by
-	// setting the named return value err.
-	defer func() {
-		if cerr := file.Close(); cerr != nil && err == nil {
-			err = constants.ErrDataServerIssue
-		}
-	}()
-
 	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
 	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
 	pendingCR := false                 // true when the last byte seen was a CR that
 	// may be half of a CRLF pair (ASCII only)
+	var transferErr error
 
 	for {
 		// renew the read deadline before every read, so only an uploader
 		// that stops sending times out, not a long upload
 		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil {
-			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
+			break
 		}
 		// Read can return data AND an error in the same call, so the bytes
 		// are handled first and the error is checked after
@@ -685,11 +678,17 @@ func storeHelper(
 		if fileType == pi.ASCII {
 			out = out[:0] // reuse the output buffer, starting empty
 			for _, b := range chunk {
-				// the previous byte was a CR: drop it if this byte is the LF
-				// that completes CRLF, otherwise it was a lone CR, so keep it
+				// Resolve a CR that may pair with this byte as CRLF or CR NUL.
 				if pendingCR {
 					pendingCR = false
-					if b != '\n' {
+					switch b {
+					case '\n':
+						out = append(out, '\n')
+						continue
+					case 0:
+						out = append(out, '\r')
+						continue
+					default:
 						out = append(out, '\r')
 					}
 				}
@@ -707,7 +706,8 @@ func storeHelper(
 		// problem, not a network problem
 		if len(chunk) > 0 {
 			if _, writeErr := file.Write(chunk); writeErr != nil {
-				return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+				transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+				break
 			}
 		}
 
@@ -718,17 +718,25 @@ func storeHelper(
 		}
 		// any other read error (reset, timeout) is a network failure
 		if readErr != nil {
-			return fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
+			break
 		}
 
 	}
 	// the stream ended while a CR was still being held back, so it was never
 	// followed by an LF; write it out instead of dropping it
-	if pendingCR {
+	if transferErr == nil && pendingCR {
 		if _, writeErr := file.Write([]byte{'\r'}); writeErr != nil {
-			return fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
 		}
 	}
 
-	return nil
+	if closeErr := file.Close(); closeErr != nil {
+		closeErr = fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr)
+		if transferErr != nil {
+			return errors.Join(transferErr, closeErr)
+		}
+		return closeErr
+	}
+	return transferErr
 }
