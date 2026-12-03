@@ -678,7 +678,7 @@ func storeHelper(
 	for {
 		// renew the read deadline before every read, so only an uploader
 		// that stops sending times out, not a long upload
-		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil {
+		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil && !errors.Is(derr, io.ErrClosedPipe) {
 			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
 			break
 		}
