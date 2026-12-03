@@ -559,3 +559,64 @@ func TestRetrieveHelperDirectoryPath(t *testing.T){
 // 		t.Skip
 // 	}
 // }
+
+//RETR
+//ASCII File (Done for now)
+//Unreadable file
+
+//STOR
+func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.StructureCode) ([]byte, error) {
+	t.Helper()
+	server, client := net.Pipe()
+
+	client.SetDeadline(time.Now().Add(3 * time.Second))
+
+	endChannel := make(chan struct{})
+	go func(){
+		defer client.Close(endChannel)
+		defer client.Close()
+		for _, chunk := range chunks {
+			if _, err := client.Write(chunk); err != nil {
+				return
+			}
+		}
+	}
+	helpErr := storeHelper(server, path, fileType, pi.STREAM, fileStructure)
+	server.Close()
+	<- endChannel
+	return storer, helpErr
+}
+//Small file(WIP)
+func TestStoreHelperSmallFile(t *testing.T) {
+	testString := []byte("test line one\ntest line two\n")
+	path := filepath.Join(t.TempDir(), "test.txt")
+	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
+	if err != nil {
+		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("Stored file could not be read:%v ", readErr)
+	}
+	CompareBytesHelper(t, data, testString, "small file")
+}
+//Empty file(WIP)
+func TestStoreHelperSmallFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.txt")
+	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
+	if err != nil {
+		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("Stored file could not be read:%v ", readErr)
+	}
+	if len(data) != 0 {
+		t.Fatalf("Expected empty file, found %d bytes", len(data))
+	}
+}
+//Binary file(WIP)
+//ASCII file(WIP)
+//Large file(WIP)
+//Overwrite existing file(WIP)
+//Invalid destination(WIP)
