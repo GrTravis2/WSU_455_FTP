@@ -505,7 +505,7 @@ func TestRetrieveHelperEmptyFile(t *testing.T) {
 func TestRetrieveHelperBinaryFile(t *testing.T) {
 	testdata := MakePayload(300)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII, pi.FILE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -516,7 +516,7 @@ func TestRetrieveHelperBinaryFile(t *testing.T) {
 func TestRetrieveHelperLargeFile(t *testing.T) {
 	testdata := MakePayload(4*1024*1024 + 133)
 	path := TempFileHelper(t, testdata)
-	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII, pi.FILE)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("%v error occured", err)
 	}
@@ -555,20 +555,23 @@ func TestRetrieveHelperDirectoryPath(t *testing.T){
 
 
 //RETR
-//ASCII File 
-//Unreadable file
+
+//ASCII File (Done)
+
+//Unreadable file (WIP)
 
 
 //STOR
-//Small file
 
-//Empty file
+//Small file(WIP)
 
-//Binary file
+//Empty file(WIP)
 
-//ASCII file
+//Binary file(WIP)
 
-//Large file
+//ASCII file(WIP)
+
+//Large file(WIP)
 
 //Overwrite existing file
 //Invalid destination
