@@ -565,16 +565,16 @@ func TestRetrieveHelperDirectoryPath(t *testing.T){
 //Unreadable file
 
 //STOR
-func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.StructureCode) ([]byte, error) {
+func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.StructureCode, chunks ...[]byte) error {
 	t.Helper()
 	server, client := net.Pipe()
 
 	client.SetDeadline(time.Now().Add(3 * time.Second))
 
 	endChannel := make(chan struct{})
-	go func(){
-		defer client.Close(endChannel)
-		defer client.Close()
+	go func() {
+		defer close(endChannel) // built-in close: signals the goroutine is done
+		defer client.Close()    // method call: ends the upload
 		for _, chunk := range chunks {
 			if _, err := client.Write(chunk); err != nil {
 				return
@@ -583,8 +583,8 @@ func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructu
 	}()
 	helpErr := storeHelper(server, path, fileType, pi.STREAM, fileStructure)
 	server.Close()
-	<- endChannel
-	return storer, helpErr
+	<-endChannel
+	return helpErr
 }
 //Small file(WIP)
 func TestStoreHelperSmallFile(t *testing.T) {
