@@ -600,10 +600,11 @@ func TestStoreHelperSmallFile(t *testing.T) {
 	}
 	CompareBytesHelper(t, data, testString, "small file")
 }
+
 //Empty file(WIP)
-func TestStoreHelperSmallFile(t *testing.T) {
+func TestStoreHelperEmptyFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "test.txt")
-	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
+	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE)
 	if err != nil {
 		t.Fatalf("StoreHelper returned an error: %v", err)
 	}
