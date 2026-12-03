@@ -481,7 +481,7 @@ func CompareBytesHelper(t *testing.T, recieved []byte, wanted []byte, caseFail s
 
 // this test is for verifying retrieve is able to retrieve a small file properly.
 func TestRetrieveHelperSmallFile(t *testing.T) {
-	testString := []byte("test line one\ntest line two\n")
+	testString := []byte("test line one\r\ntest line two\r\n")
 	path := TempFileHelper(t, testString)
 	retrieved, err := RunRetrieveHelper(t, path, pi.ASCII, pi.FILE)
 	if err != nil {
