@@ -13,8 +13,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
@@ -394,14 +396,14 @@ func TestStructureHandler(t *testing.T) {
 		caseName string
 	}{
 		{"STRU F", 200, pi.FILE, "File"},
-		{"STRU R", 504, pi.FILE, "Record"},
+		{"STRU R", 200, pi.RECORD, "Record"},
 		{"STRU P", 504, pi.FILE, "Page"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.caseName, func(t *testing.T) {
 			session := makeDefaultControlSession(nil)
-			session.Path, session.Type = "/files", pi.IMAGE
-			if tc.code == 200 {
+			session.Path, session.Type = "/files", pi.ASCII
+			if tc.code == 200 && tc.expected == pi.FILE {
 				session.Structure = pi.RECORD
 			}
 			expected := session
@@ -847,5 +849,142 @@ func TestStoreHelper(t *testing.T) {
 		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
 			t.Fatalf("%s case: received file contents do not match expected!", tc.caseName)
 		}
+	}
+}
+
+func TestRecordTransfers(t *testing.T) {
+	for _, tc := range []struct {
+		name, local, upload, download string
+	}{
+		{"empty file", "", "\xff\x02", "\xff\x02"},
+		{"empty record", "\n", "\xff\x03", "\xff\x03"},
+		{"separate EOF", "one\n", "one\xff\x01\xff\x02", "one\xff\x03"},
+		{"empty records", "\none\n\ntwo\n\n", "\xff\x01one\xff\x01\xff\x01two\xff\x01\xff\x03", "\xff\x01one\xff\x01\xff\x01two\xff\x01\xff\x03"},
+		{"payload controls", "a\\r\\nb\\r\x00\\n\\\\\x00\x01\x02\x03\xff\n", "a\r\nb\r\x00\n\\\x00\x01\x02\x03\xff\xff\xff\x03", "a\r\nb\r\x00\n\\\x00\x01\x02\x03\xff\xff\xff\x03"},
+		{"large record", strings.Repeat("x", 32767) + "\xff\nlast\n", strings.Repeat("x", 32767) + "\xff\xff\xff\x01last\xff\x03", strings.Repeat("x", 32767) + "\xff\xff\xff\x01last\xff\x03"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			session := newFileAccessSession(t, dir, true, true)
+			reply, err := session.StructureHandler(&pi.StructureArgs{Code: pi.RECORD})
+			if err != nil || reply != constants.CommandOkReply {
+				t.Fatalf("STRU R: %v, %v", reply, err)
+			}
+			if reply, _ := fileTransfer(t, session, pi.MakeStorCmd("file"), tc.upload); reply != constants.FileTransferSuccessfulReply {
+				t.Fatal(reply)
+			}
+			if local, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(local) != tc.local {
+				t.Fatalf("stored %d bytes, expected %d, error %v", len(local), len(tc.local), err)
+			}
+			if reply, wire := fileTransfer(t, session, pi.MakeRetrCmd("file"), ""); reply != constants.FileTransferSuccessfulReply || string(wire) != tc.download {
+				t.Fatalf("download %d bytes, expected %d, reply %v", len(wire), len(tc.download), reply)
+			}
+		})
+	}
+}
+
+func TestRetrieveRecordsLocalLines(t *testing.T) {
+	for _, tc := range []struct {
+		name, local, wire string
+		err               error
+	}{
+		{"unterminated final record", "one\nlast", "one\xff\x01last\xff\x03", nil},
+		{"CRLF lines", "one\r\n\r\nlast\r\n", "one\xff\x01\xff\x01last\xff\x03", nil},
+		{"split local escape", strings.Repeat("x", 32767) + "\\r\\n\\\\\n", strings.Repeat("x", 32767) + "\r\n\\\xff\x03", nil},
+		{"split CRLF", strings.Repeat("x", 32767) + "\r\n\n", strings.Repeat("x", 32767) + "\xff\x01\xff\x03", nil},
+		{"trailing escape", "one\\", "", constants.ErrDataServerIssue},
+		{"invalid escape", "one\\q", "", constants.ErrDataServerIssue},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			_, err := RunRetrieveHelper(t, TempFileHelper(t, []byte(tc.local)), pi.ASCII, pi.RECORD, &wire)
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("error %v, expected %v", err, tc.err)
+			}
+			if tc.err == nil {
+				CompareBytesHelper(t, wire.Bytes(), []byte(tc.wire), tc.name)
+			}
+		})
+	}
+}
+
+func TestStoreRecordsSplitControls(t *testing.T) {
+	wire := "first\r\nline\xff\x01\xff\x01last\xff\xff\xff\x03"
+	path := filepath.Join(t.TempDir(), "file")
+	_, err := RunStoreHelper(t, path, pi.ASCII, pi.RECORD, iotest.OneByteReader(strings.NewReader(wire)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, err := os.ReadFile(path)
+	if err != nil || string(local) != "first\\r\\nline\n\nlast\xff\n" {
+		t.Fatalf("local %q, error %v", local, err)
+	}
+}
+
+func TestStoreRecordsInvalidStream(t *testing.T) {
+	for _, wire := range []string{"", "payload", "payload\xff", "\xff\xff", "one\xff\x01", "one\xff\x02", "\xff\x00", "\xff\x04"} {
+		t.Run(wire, func(t *testing.T) {
+			session := newFileAccessSession(t, t.TempDir(), true, true)
+			session.Structure = pi.RECORD
+			if reply, _ := fileTransfer(t, session, pi.MakeStorCmd("file"), wire); reply != constants.DataConnectionAbortedReply {
+				t.Fatalf("malformed stream returned %v", reply)
+			}
+		})
+	}
+}
+
+func TestRecordTransferPermissions(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("unchanged\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		path    string
+		allowed bool
+	}{{"file", false}, {"../escape", true}} {
+		session := newFileAccessSession(t, dir, tc.allowed, tc.allowed)
+		session.Structure = pi.RECORD
+		for _, cmd := range []pi.FTPCommand{pi.MakeRetrCmd(tc.path), pi.MakeStorCmd(tc.path)} {
+			if reply, _ := fileTransfer(t, session, cmd, "replacement\xff\x03"); reply != constants.FileUnavailableReply {
+				t.Fatalf("%s: %v", cmd.String(), reply)
+			}
+		}
+	}
+	if local, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(local) != "unchanged\n" {
+		t.Fatalf("denied upload modified file: %q, %v", local, err)
+	}
+}
+
+func TestRecordTransferIOErrors(t *testing.T) {
+	file, err := os.CreateTemp(t.TempDir(), "records")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	conn, peer := net.Pipe()
+	defer conn.Close()
+	defer peer.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	peer.SetDeadline(time.Now().Add(3 * time.Second))
+	// A completed frame must report a local write error as 451, not 426.
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.WriteString(peer, "one\xff\x03")
+		done <- err
+	}()
+	if err := storeHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
+		t.Fatalf("closed destination: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	peer.Close()
+	file, err = os.Open(TempFileHelper(t, []byte("one\n")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if err := retrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
+		t.Fatalf("closed receiver: %v", err)
 	}
 }

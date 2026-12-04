@@ -608,7 +608,8 @@ func (session *controlSession) dataSessionHandler(
 ) {
 	defer dataConn.Close()
 
-	if (fileType != pi.ASCII && fileType != pi.IMAGE) || fileMode != pi.STREAM || fileStructure != pi.FILE {
+	if (fileType != pi.ASCII && fileType != pi.IMAGE) || fileMode != pi.STREAM ||
+		(fileStructure != pi.FILE && (fileStructure != pi.RECORD || fileType != pi.ASCII)) {
 		dataChan <- transferJob{fileOp, path, constants.ParameterNotImplementedReply}
 		return
 	}
@@ -660,6 +661,10 @@ func retrieveHelper(
 	buf := make([]byte, 32*1024) // holds each chunk read from the file
 	out := make([]byte, 0, 2*len(buf)+2)
 	pendingCR := false // a CR is held until the next byte resolves it (ASCII only)
+	// Record files use local lines; \r, \n, and \\ escape payload bytes.
+	record := fileStructure == pi.RECORD
+	escaped, pendingEOR := false, false
+	recordMarker := common.RecordEOF
 
 	for {
 		// Read can return data AND an error together, so handle the bytes first
@@ -669,25 +674,75 @@ func retrieveHelper(
 		if fileType == pi.ASCII {
 			out = out[:0] // reuse the output buffer, starting empty
 			for _, b := range chunk {
-				// Resolve a CR as either CRLF or CR NUL in NVT-ASCII.
+				if record {
+					recordMarker = common.RecordEOR | common.RecordEOF
+					if pendingEOR {
+						out = append(out, common.RecordEscape, common.RecordEOR)
+						pendingEOR = false
+					}
+				}
+				// Resolve a CR as either a line ending or a payload byte.
 				if pendingCR {
 					pendingCR = false
 					if b == '\n' {
-						out = append(out, '\r', '\n')
+						if record {
+							pendingEOR = true
+						} else {
+							out = append(out, '\r', '\n')
+						}
 						continue
 					}
-					out = append(out, '\r', 0)
+					out = append(out, '\r')
+					if !record {
+						out = append(out, 0)
+					}
+				}
+				if record {
+					if escaped {
+						escaped = false
+						switch b {
+						case 'r':
+							b = '\r'
+						case 'n':
+							b = '\n'
+						case '\\':
+						default:
+							return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, common.ErrInvalidRecord)
+						}
+						out = common.AppendRecordByte(out, b)
+						continue
+					}
+					if b == '\\' {
+						escaped = true
+						continue
+					}
 				}
 				switch b {
 				case '\r':
 					pendingCR = true
 				case '\n':
-					out = append(out, '\r', '\n')
+					if record {
+						pendingEOR = true
+					} else {
+						out = append(out, '\r', '\n')
+					}
 				default:
-					out = append(out, b)
+					if record {
+						out = common.AppendRecordByte(out, b)
+					} else {
+						out = append(out, b)
+					}
 				}
 			}
-			if readErr == io.EOF && pendingCR {
+			if readErr == io.EOF && record {
+				if escaped {
+					return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, io.ErrUnexpectedEOF)
+				}
+				if pendingCR {
+					out = common.AppendRecordByte(out, '\r')
+				}
+				out = append(out, common.RecordEscape, recordMarker)
+			} else if readErr == io.EOF && pendingCR {
 				out = append(out, '\r', 0)
 				pendingCR = false
 			}
@@ -701,7 +756,10 @@ func retrieveHelper(
 				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, derr)
 			}
 			// a write failure or timeout is a network problem
-			if _, writeErr := conn.Write(chunk); writeErr != nil {
+			if n, writeErr := conn.Write(chunk); writeErr != nil || n != len(chunk) {
+				if writeErr == nil {
+					writeErr = io.ErrShortWrite
+				}
 				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, writeErr)
 			}
 		}
@@ -731,6 +789,9 @@ func storeHelper(
 	pendingCR := false                 // true when the last byte seen was a CR that
 	// may be half of a CRLF pair (ASCII only)
 	var transferErr error
+	var decoder common.RecordDecoder
+	record := fileStructure == pi.RECORD
+	recordEOF := false
 
 	for {
 		// renew the read deadline before every read, so only an uploader
@@ -747,6 +808,34 @@ func storeHelper(
 		if fileType == pi.ASCII {
 			out = out[:0] // reuse the output buffer, starting empty
 			for _, b := range chunk {
+				if record {
+					data, marker, err := decoder.DecodeByte(b)
+					if err != nil {
+						transferErr = fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, err)
+						break
+					}
+					if !data {
+						if marker&common.RecordEOR != 0 {
+							out = append(out, '\n')
+						}
+						if marker&common.RecordEOF != 0 {
+							recordEOF = true
+							break
+						}
+						continue
+					}
+					switch b {
+					case '\r':
+						out = append(out, '\\', 'r')
+					case '\n':
+						out = append(out, '\\', 'n')
+					case '\\':
+						out = append(out, '\\', '\\')
+					default:
+						out = append(out, b)
+					}
+					continue
+				}
 				// Resolve a CR that may pair with this byte as CRLF or CR NUL.
 				if pendingCR {
 					pendingCR = false
@@ -771,6 +860,9 @@ func storeHelper(
 			}
 			chunk = out // write the converted bytes instead of the raw ones
 		}
+		if transferErr != nil {
+			break
+		}
 		// write whatever this pass produced; a write failure is a disk
 		// problem, not a network problem
 		if len(chunk) > 0 {
@@ -780,9 +872,15 @@ func storeHelper(
 			}
 		}
 
+		if recordEOF {
+			break
+		}
 		// io.EOF means the sender closed the connection: in stream mode
 		// that is how the end of the file is signalled, so the upload is done
 		if readErr == io.EOF {
+			if record {
+				transferErr = fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, io.ErrUnexpectedEOF)
+			}
 			break
 		}
 		// any other read error (reset, timeout) is a network failure
