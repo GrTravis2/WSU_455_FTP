@@ -468,6 +468,11 @@ func RunRetrieveHelper(
 	receiver io.Writer,
 ) (int64, error) {
 	t.Helper()
+	file, err := os.Open(path)
+	if err != nil {
+		return 0, constants.ErrFileNotFound
+	}
+	defer file.Close()
 	serverSideDataConn, clientSideDataConn := net.Pipe()
 	defer clientSideDataConn.Close()
 	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
@@ -485,7 +490,7 @@ func RunRetrieveHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := retrieveHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	helpErr := retrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -616,6 +621,11 @@ func RunStoreHelper(
 	reader io.Reader,
 ) (int64, error) {
 	t.Helper()
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return 0, constants.ErrFileNotFound
+	}
+	defer file.Close()
 	serverSideDataConn, clientSideDataConn := net.Pipe()
 
 	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
@@ -632,7 +642,7 @@ func RunStoreHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := storeHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	helpErr := storeHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)

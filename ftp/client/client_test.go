@@ -362,11 +362,11 @@ func TestClientRetrieve(t *testing.T) {
 			t.Fatalf("Unable to create tempfile: %v", err)
 		}
 		defer os.Remove(temp.Name())
-		err = client.Store(temp.Name())
+		err = client.Store(tc.fileName)
 		if err != nil {
 			t.Fatalf("%s case: setup store failed: %v", tc.caseName, err)
 		}
-		err = client.Retrieve(temp.Name())
+		err = client.Retrieve(tc.fileName)
 		if err != nil {
 			t.Fatalf("%s case: Retrieve failed: %v", tc.caseName, err)
 		}

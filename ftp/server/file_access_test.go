@@ -13,6 +13,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
 )
@@ -29,27 +30,90 @@ func newFileAccessSession(t *testing.T, dir string, upload, download bool) *cont
 	return &session
 }
 
+// Exercise the command router, passive data controller, and transfer helpers together.
+func fileTransfer(t *testing.T, session *controlSession, cmd pi.FTPCommand, payload string) (pi.FTPReply, []byte) {
+	t.Helper()
+	control, peer := net.Pipe()
+	defer control.Close()
+	defer peer.Close()
+	peer.SetDeadline(time.Now().Add(3 * time.Second))
+	session.controlConn = control
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	defer func() { session.dataConnListener = nil }()
+	session.dataConnListener = listener
+	data, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer data.Close()
+	data.SetDeadline(time.Now().Add(3 * time.Second))
+	done := make(chan error, 1)
+	go func() {
+		reply, err := session.RouteHandler(&cmd)
+		if err == nil {
+			err = common.SendReply(control, reply)
+		}
+		done <- err
+		control.Close()
+	}()
+	reader := bufio.NewReader(peer)
+	reply, err := common.WaitForReply(peer, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var received []byte
+	if reply.Code == 150 {
+		if cmd.Token == pi.STOR {
+			_, err = io.WriteString(data, payload)
+		} else {
+			received, err = io.ReadAll(data)
+		}
+		data.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply, err = common.WaitForReply(peer, reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); !errors.Is(err, net.ErrClosed) || session.dataConnListener != nil {
+		t.Fatalf("transfer did not close and clear PASV listener: %v", err)
+	}
+	return reply, received
+}
+
 func TestFileAccess(t *testing.T) {
-	session := newFileAccessSession(t, t.TempDir(), true, true)
-	for _, contents := range []string{"original contents", "short"} {
-		file, err := session.openFile("file", true)
-		if err != nil {
-			t.Fatal(err)
-		}
-		_, writeErr := io.WriteString(file, contents)
-		closeErr := file.Close()
-		if writeErr != nil || closeErr != nil {
-			t.Fatalf("upload: %v, %v", writeErr, closeErr)
-		}
-		file, err = session.openFile("file", false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data, readErr := io.ReadAll(file)
-		closeErr = file.Close()
-		if readErr != nil || closeErr != nil || string(data) != contents {
-			t.Fatalf("download: %q, %v, %v", data, readErr, closeErr)
-		}
+	dir := t.TempDir()
+	session := newFileAccessSession(t, dir, true, true)
+	for _, tc := range []struct {
+		name        string
+		fileType    pi.TypeCode
+		local, wire string
+	}{
+		{"ASCII", pi.ASCII, "first\nsecond\rtail\r", "first\r\nsecond\r\x00tail\r\x00"},
+		{"IMAGE", pi.IMAGE, string(MakePayload(300)), string(MakePayload(300))},
+		{"short overwrite", pi.ASCII, "short", "short"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			session.Type = tc.fileType
+			if reply, _ := fileTransfer(t, session, pi.MakeStorCmd("file"), tc.wire); reply.Code != 226 {
+				t.Fatal(reply)
+			}
+			if contents, err := os.ReadFile(filepath.Join(dir, "file")); err != nil || string(contents) != tc.local {
+				t.Fatalf("stored %q, error %v", contents, err)
+			}
+			if reply, contents := fileTransfer(t, session, pi.MakeRetrCmd("file"), ""); reply.Code != 226 || string(contents) != tc.wire {
+				t.Fatalf("download %q, reply %v", contents, reply)
+			}
+		})
 	}
 }
 
@@ -69,49 +133,30 @@ func TestFileAccessPermissions(t *testing.T) {
 			session := newFileAccessSession(t, dir, tc.upload, tc.download)
 			for _, op := range []struct {
 				cmd     pi.FTPCommand
-				upload  bool
 				allowed bool
 			}{
-				{pi.MakeRetrCmd("existing"), false, tc.download},
-				{pi.MakeStorCmd("existing"), true, tc.upload},
+				{pi.MakeRetrCmd("existing"), tc.download},
+				{pi.MakeStorCmd("new"), tc.upload},
+				{pi.MakeStorCmd("existing"), tc.upload},
 			} {
-				want := uint32(502)
-				if !op.allowed {
-					want = constants.FileUnavailableReply.Code
-				}
-				if reply, err := session.RouteHandler(&op.cmd); err != nil || reply.Code != want {
-					t.Fatalf("%v: %v, %v", op.cmd.Token, reply, err)
-				}
+				want := uint32(550)
 				if op.allowed {
-					path := "existing"
-					if op.upload {
-						path = "new"
-					}
-					file, err := session.openFile(path, op.upload)
-					if err != nil {
-						t.Fatalf("permitted %v: %v", op.cmd.Token, err)
-					}
-					if err := file.Close(); err != nil {
-						t.Fatal(err)
-					}
-					continue
+					want = 226
 				}
-				for _, path := range []string{"existing", "new"} {
-					file, err := session.openFile(path, op.upload)
-					if file != nil {
-						file.Close()
-					}
-					if file != nil || !errors.Is(err, fs.ErrPermission) {
-						t.Fatalf("denied %v opened %q: %v", op.cmd.Token, path, err)
-					}
+				if reply, _ := fileTransfer(t, session, op.cmd, "short"); reply.Code != want {
+					t.Fatalf("%v: %v", op.cmd, reply)
 				}
 			}
-			if data, err := os.ReadFile(filepath.Join(dir, "existing")); err != nil || string(data) != "unchanged" {
-				t.Fatalf("existing file changed: %q, %v", data, err)
+			want := "unchanged"
+			if tc.upload {
+				want = "short"
+			}
+			if contents, err := os.ReadFile(filepath.Join(dir, "existing")); err != nil || string(contents) != want {
+				t.Fatalf("existing file: %q, %v", contents, err)
 			}
 			_, err := os.Stat(filepath.Join(dir, "new"))
 			if tc.upload && err != nil || !tc.upload && !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("upload permission=%v, new file: %v", tc.upload, err)
+				t.Fatalf("new file: %v", err)
 			}
 		})
 	}
@@ -130,6 +175,9 @@ func TestFileAccessPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if err := os.WriteFile(filepath.Join(other, "file"), []byte("bob private"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	session := newFileAccessSession(t, dir, true, true)
 	type pathCase struct {
 		name, path, target string
@@ -137,6 +185,8 @@ func TestFileAccessPaths(t *testing.T) {
 	}
 	cases := []pathCase{
 		{"normal", "file", "", true},
+		{"missing parent", "missing/file", "", false},
+		{"directory", ".", "", false},
 		{"parent inside root", "nested/../file", "", true},
 		{"other user", "../bob/file", "", false},
 		{"new outside file", "../bob/new", "", false},
@@ -166,22 +216,54 @@ func TestFileAccessPaths(t *testing.T) {
 				}
 				defer os.Remove(link)
 			}
-			for _, upload := range []bool{false, true} {
-				file, err := session.openFile(tc.path, upload)
-				if file != nil {
-					file.Close()
+			for _, cmd := range []pi.FTPCommand{pi.MakeRetrCmd(tc.path), pi.MakeStorCmd(tc.path)} {
+				want := uint32(550)
+				if tc.allowed {
+					want = 226
 				}
-				if (err == nil) != tc.allowed || (file != nil) != tc.allowed {
-					t.Fatalf("upload=%v, allowed=%v: %v", upload, tc.allowed, err)
+				if reply, _ := fileTransfer(t, session, cmd, "private"); reply.Code != want {
+					t.Fatalf("%v: %v", cmd, reply)
 				}
 			}
 		})
 	}
-	if data, err := os.ReadFile(filepath.Join(other, "file")); err != nil || string(data) != "private" {
+	if data, err := os.ReadFile(filepath.Join(other, "file")); err != nil || string(data) != "bob private" {
 		t.Fatalf("outside file changed: %q, %v", data, err)
 	}
 	if _, err := os.Stat(filepath.Join(other, "new")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("outside file created: %v", err)
+	}
+	for _, tc := range []struct{ root, contents string }{{dir, "private"}, {other, "bob private"}} {
+		user := newFileAccessSession(t, tc.root, true, true)
+		if reply, contents := fileTransfer(t, user, pi.MakeRetrCmd("file"), ""); reply.Code != 226 || string(contents) != tc.contents {
+			t.Fatalf("user root %s: %q, %v", tc.root, contents, reply)
+		}
+	}
+}
+
+func TestFileAccessTransferSettings(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "existing"), []byte("unchanged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session := newFileAccessSession(t, dir, true, true)
+	for _, tc := range []struct {
+		fileType  pi.TypeCode
+		mode      pi.ModeCode
+		structure pi.StructureCode
+	}{{pi.LOCAL, pi.STREAM, pi.FILE}, {pi.ASCII, pi.BLOCK, pi.FILE}, {pi.ASCII, pi.STREAM, pi.RECORD}} {
+		session.Type, session.Mode, session.Structure = tc.fileType, tc.mode, tc.structure
+		for _, path := range []string{"existing", "new"} {
+			if reply, _ := fileTransfer(t, session, pi.MakeStorCmd(path), "overwrite"); reply.Code != 504 {
+				t.Fatal(reply)
+			}
+		}
+	}
+	if contents, err := os.ReadFile(filepath.Join(dir, "existing")); err != nil || string(contents) != "unchanged" {
+		t.Fatalf("unsupported settings truncated file: %q, %v", contents, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "new")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("unsupported settings created file: %v", err)
 	}
 }
 
@@ -194,6 +276,7 @@ func TestFileAccessSessions(t *testing.T) {
 	}{
 		{"quit", login + "QUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.QuitConnectionReply}, 0},
 		{"disconnect", login, "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply}, 0},
+		{"permissions denied", login + "RETR file\r\nSTOR file\r\nNOOP\r\nQUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.FileUnavailableReply, constants.FileUnavailableReply, constants.CommandOkReply, constants.QuitConnectionReply}, 0},
 		{"unknown user", "USER unknown\r\n", "", []pi.FTPReply{constants.NotLoggedInReply}, 0},
 		{"bad password", "USER user\r\nPASS wrong\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.NotLoggedInReply}, 0},
 		{"missing root", login, "missing", []pi.FTPReply{constants.UsernameOkReply, constants.NotLoggedInReply}, 0},
@@ -212,7 +295,8 @@ func TestFileAccessSessions(t *testing.T) {
 				dir = ""
 			}
 			session := makeDefaultControlSession(nil)
-			session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, true, true}
+			allowed := tc.name != "permissions denied"
+			session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, allowed, allowed}
 			conn, client := net.Pipe()
 			t.Cleanup(func() { client.Close() })
 			client.SetDeadline(time.Now().Add(3 * time.Second))

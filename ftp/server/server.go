@@ -435,6 +435,10 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
 	if reply := session.fileAccessReply(false); reply.Code != 0 {
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return reply, nil
 	}
 	if session.dataConnListener == nil {
@@ -451,7 +455,7 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	go dataSessionHandler(
+	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
 		done,
@@ -481,6 +485,10 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
 	if reply := session.fileAccessReply(true); reply.Code != 0 {
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return reply, nil
 	}
 	if session.dataConnListener == nil {
@@ -499,7 +507,7 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	go dataSessionHandler(
+	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
 		done,
@@ -572,7 +580,7 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 }
 
 // Create a new thread for handling a data transaction (store/retr)
-func dataSessionHandler(
+func (session *controlSession) dataSessionHandler(
 	dataConn net.Conn,
 	dataChan chan transferJob,
 	doneChan chan bool,
@@ -581,23 +589,26 @@ func dataSessionHandler(
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
-	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+	dataHandlerFn func(net.Conn, *os.File, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) {
 	defer dataConn.Close()
 
-	// check path is valid before continuing, only for RETR command
-	// since STOR creates files if they do not already exist
-	if fileOp != pi.STOR {
-		_, err := os.Stat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
-			return
-		}
+	if (fileType != pi.ASCII && fileType != pi.IMAGE) || fileMode != pi.STREAM || fileStructure != pi.FILE {
+		dataChan <- transferJob{fileOp, path, constants.ParameterNotImplementedReply}
+		return
+	}
+	file, err := session.openFile(path, fileOp == pi.STOR)
+	if err != nil {
+		dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
+		return
 	}
 	// setup looks good, send intermediate reply before doing the actual transfer
 	dataChan <- transferJob{fileOp, path, constants.FileStatusOkReply}
 	// run the file transfer helper function passed
-	err := dataHandlerFn(dataConn, path, fileType, fileMode, fileStructure)
+	err = dataHandlerFn(dataConn, file, fileType, fileMode, fileStructure)
+	if closeErr := file.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
+	}
 	if err != nil { // error occurred handling file
 		reply, err := mapFileOpsErrorToFTPReply(err)
 		if err != nil { // this error has no registered supply
@@ -612,31 +623,11 @@ func dataSessionHandler(
 
 func retrieveHelper(
 	conn net.Conn,
-	path string,
+	file *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	// reject unsupported types before touching the disk:
-	// ASCII, IMAGE and LOCAL, EBCDIC are handled, anything else is not
-	switch fileType {
-	case pi.ASCII, pi.IMAGE:
-	default:
-		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
-	}
-
-	file, err := os.Open(path)
-	// a missing file or a permission problem maps to ErrFileNotFound,
-	// any other open failure maps to ErrDataServerIssue
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return constants.ErrFileNotFound
-		}
-		return constants.ErrDataServerIssue
-	}
-	// close on every exit path (read-only, so the close error can't lose data)
-	defer file.Close()
-
 	info, err := file.Stat()
 	// without file info the helper can't continue
 	if err != nil {
@@ -711,29 +702,11 @@ func retrieveHelper(
 
 func storeHelper(
 	conn net.Conn,
-	path string,
+	file *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	// check the type BEFORE opening: O_TRUNC empties an existing file the
-	// moment the open succeeds, so an unsupported type must not reach it.
-	// ASCII, IMAGE and LOCAL, EBCDIC are handled; anything is rejected.
-	if fileType != pi.ASCII && fileType != pi.IMAGE {
-		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
-	}
-
-	// create the file if missing, open write-only, and truncate any old
-	// contents so a shorter upload leaves no leftover bytes
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	// a missing directory or a permission problem maps to ErrFileNotFound,
-	// any other open failure maps to ErrDataServerIssue
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return constants.ErrFileNotFound
-		}
-		return constants.ErrDataServerIssue
-	}
 	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
 	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
 	pendingCR := false                 // true when the last byte seen was a CR that
@@ -808,12 +781,5 @@ func storeHelper(
 		}
 	}
 
-	if closeErr := file.Close(); closeErr != nil {
-		closeErr = fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr)
-		if transferErr != nil {
-			return errors.Join(transferErr, closeErr)
-		}
-		return closeErr
-	}
 	return transferErr
 }
