@@ -19,7 +19,7 @@ import (
 
 func newFileAccessSession(t *testing.T, dir string, upload, download bool) *controlSession {
 	t.Helper()
-	session := makeDefaultControlSession()
+	session := makeDefaultControlSession(nil)
 	session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, upload, download}
 	reply, err := session.PassHandler(constants.DEFAULT_USER, &pi.PassArgs{Password: constants.DEFAULT_PASS})
 	if err != nil || reply != constants.UserLoggedInReply {
@@ -211,12 +211,13 @@ func TestFileAccessSessions(t *testing.T) {
 			case "empty":
 				dir = ""
 			}
-			session := makeDefaultControlSession()
+			session := makeDefaultControlSession(nil)
 			session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, true, true}
 			conn, client := net.Pipe()
 			t.Cleanup(func() { client.Close() })
 			client.SetDeadline(time.Now().Add(3 * time.Second))
-			wait := startControlSession(t, &failingWriteConn{Conn: conn, failAt: tc.failAt}, session)
+			session.controlConn = &failingWriteConn{Conn: conn, failAt: tc.failAt}
+			wait := startControlSession(t, session)
 			reader := bufio.NewReader(client)
 			readControlReply(t, reader, constants.ServiceReadyReply.String(), tc.name)
 			if _, err := io.WriteString(client, tc.commands); err != nil {
@@ -259,7 +260,7 @@ func TestDefaultFileRoot(t *testing.T) {
 			if err := Run(ctx, "127.0.0.1", "0"); (err != nil) != blocked {
 				t.Fatalf("initialize root: %v", err)
 			}
-			session := makeDefaultControlSession()
+			session := makeDefaultControlSession(nil)
 			defer session.closeFileAccess()
 			reply, err := session.PassHandler(constants.DEFAULT_USER, &pi.PassArgs{Password: constants.DEFAULT_PASS})
 			want := constants.UserLoggedInReply

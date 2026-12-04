@@ -33,5 +33,6 @@ go.work.sum
 /ftp-data/
 
 # Editor/IDE
+.vs/
 # .idea/
 # .vscode/
