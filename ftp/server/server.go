@@ -554,7 +554,7 @@ func retrieveHelper(
 	// reject unsupported types before touching the disk:
 	// ASCII, IMAGE and LOCAL, EBCDIC are handled, anything else is not
 	switch fileType {
-	case pi.ASCII, pi.IMAGE, pi.LOCAL, pi.EBCDIC:
+	case pi.ASCII, pi.IMAGE:
 	default:
 		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
 	}
