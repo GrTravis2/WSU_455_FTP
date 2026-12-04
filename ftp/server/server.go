@@ -494,7 +494,8 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 		reply = constants.DataConnectionFailToOpenReply
 	case errors.Is(err, constants.ErrDataConnectionClosed):
 		reply = constants.DataConnectionAbortedReply
-	case errors.Is(err, constants.ErrDataServerIssue):
+	case errors.Is(err, constants.ErrDataServerIssue),
+		errors.Is(err, errors.ErrUnsupported):
 		reply = constants.DataConnectionServerErrorReply
 	case errors.Is(err, constants.ErrFileNotFound):
 		reply = constants.FileUnavailableReply
@@ -652,9 +653,7 @@ func storeHelper(
 	// check the type BEFORE opening: O_TRUNC empties an existing file the
 	// moment the open succeeds, so an unsupported type must not reach it.
 	// ASCII, IMAGE and LOCAL, EBCDIC are handled; anything is rejected.
-	switch fileType {
-	case pi.ASCII, pi.IMAGE, pi.LOCAL, pi.EBCDIC:
-	default:
+	if fileType != pi.ASCII && fileType != pi.IMAGE {
 		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
 	}
 
