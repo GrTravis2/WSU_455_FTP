@@ -13,7 +13,9 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
@@ -563,6 +565,7 @@ func (session *controlSession) PASVHandler() (pi.FTPReply, error) {
 
 func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 	var reply pi.FTPReply
+	var pathErr *fs.PathError
 	switch {
 	case errors.Is(err, constants.ErrFailedDataConnection):
 		reply = constants.DataConnectionFailToOpenReply
@@ -571,8 +574,20 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 	case errors.Is(err, constants.ErrDataServerIssue),
 		errors.Is(err, errors.ErrUnsupported):
 		reply = constants.DataConnectionServerErrorReply
-	case errors.Is(err, constants.ErrFileNotFound):
+	case errors.Is(err, constants.ErrFileNotFound), errors.Is(err, fs.ErrNotExist),
+		errors.Is(err, fs.ErrPermission), errors.Is(err, fs.ErrInvalid),
+		errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR),
+		errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.ELOOP):
 		reply = constants.FileUnavailableReply
+	case errors.As(err, &pathErr):
+		reply = constants.DataConnectionServerErrorReply
+		// Go 1.25.5's Root containment and empty-path errors have no exported sentinel.
+		// Windows codes: invalid name, filename too long, and invalid directory.
+		if pathErr.Err.Error() == "path escapes from parent" || pathErr.Err.Error() == "empty path" ||
+			(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(123)) ||
+				errors.Is(err, syscall.Errno(206)) || errors.Is(err, syscall.Errno(267)))) {
+			reply = constants.FileUnavailableReply
+		}
 	default:
 		return pi.FTPReply{}, fmt.Errorf("dataSessionHandler returned an unregistered error, please add it: %v", err)
 	}
@@ -599,7 +614,11 @@ func (session *controlSession) dataSessionHandler(
 	}
 	file, err := session.openFile(path, fileOp == pi.STOR)
 	if err != nil {
-		dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
+		reply, mapErr := mapFileOpsErrorToFTPReply(err)
+		if mapErr != nil {
+			reply = constants.DataConnectionServerErrorReply
+		}
+		dataChan <- transferJob{fileOp, path, reply}
 		return
 	}
 	// setup looks good, send intermediate reply before doing the actual transfer

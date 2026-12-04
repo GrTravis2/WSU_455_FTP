@@ -185,6 +185,8 @@ func TestFileAccessPaths(t *testing.T) {
 	}
 	cases := []pathCase{
 		{"normal", "file", "", true},
+		{"empty", "", "", false},
+		{"invalid NUL", "bad\x00name", "", false},
 		{"missing parent", "missing/file", "", false},
 		{"directory", ".", "", false},
 		{"parent inside root", "nested/../file", "", true},
@@ -200,7 +202,7 @@ func TestFileAccessPaths(t *testing.T) {
 		{"absolute internal symlink", "link", filepath.Join(dir, "file"), false},
 	}
 	if runtime.GOOS == "windows" {
-		for _, path := range []string{`..\bob\file`, `..\bob\new`, `\Windows\win.ini`, `C:escape`, `\\localhost\share\file`, `NUL`} {
+		for _, path := range []string{`..\bob\file`, `..\bob\new`, `\Windows\win.ini`, `C:escape`, `\\localhost\share\file`, `NUL`, `bad?name`} {
 			cases = append(cases, pathCase{path, path, "", false})
 		}
 	}
@@ -237,6 +239,46 @@ func TestFileAccessPaths(t *testing.T) {
 		user := newFileAccessSession(t, tc.root, true, true)
 		if reply, contents := fileTransfer(t, user, pi.MakeRetrCmd("file"), ""); reply.Code != 226 || string(contents) != tc.contents {
 			t.Fatalf("user root %s: %q, %v", tc.root, contents, reply)
+		}
+	}
+}
+
+func TestFileOpenErrorReplies(t *testing.T) {
+	type errorCase struct {
+		name string
+		err  error
+		code uint32
+	}
+	cases := []errorCase{
+		{"missing", fs.ErrNotExist, 550}, {"permission", fs.ErrPermission, 550},
+		{"invalid", fs.ErrInvalid, 550}, {"invalid argument", syscall.EINVAL, 550},
+		{"not a directory", syscall.ENOTDIR, 550}, {"directory", syscall.EISDIR, 550},
+		{"long name", syscall.ENAMETOOLONG, 550}, {"symlink loop", syscall.ELOOP, 550},
+		{"root escape", errors.New("path escapes from parent"), 550}, {"empty path", errors.New("empty path"), 550},
+		{"descriptor limit", syscall.EMFILE, 451}, {"system descriptor limit", syscall.ENFILE, 451},
+		{"memory", syscall.ENOMEM, 451}, {"disk full", syscall.ENOSPC, 451},
+		{"I/O", syscall.EIO, 451}, {"closed root", fs.ErrClosed, 451},
+		{"unknown failure", errors.New("internal failure"), 451},
+	}
+	if runtime.GOOS == "windows" {
+		for _, errno := range []syscall.Errno{123, 206, 267} {
+			cases = append(cases, errorCase{errno.Error(), errno, 550})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// A user-controlled filename must not make an internal error look like a root escape.
+			err := &fs.PathError{Op: "openat", Path: "path escapes from parent", Err: tc.err}
+			if reply, err := mapFileOpsErrorToFTPReply(err); err != nil || reply.Code != tc.code {
+				t.Fatalf("reply %v, error %v", reply, err)
+			}
+		})
+	}
+	session := newFileAccessSession(t, t.TempDir(), true, true)
+	session.root.Close()
+	for _, cmd := range []pi.FTPCommand{pi.MakeRetrCmd("file"), pi.MakeStorCmd("file")} {
+		if reply, _ := fileTransfer(t, session, cmd, ""); reply.Code != 451 {
+			t.Fatalf("closed root: %v", reply)
 		}
 	}
 }
