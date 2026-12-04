@@ -350,6 +350,9 @@ func (session *controlSession) TypeHandler(args *pi.TypeArgs) (pi.FTPReply, erro
 	if args.Code != pi.IMAGE && (args.Code != pi.ASCII || args.Format != pi.NONPRINT) {
 		return constants.ParameterNotImplementedReply, nil
 	}
+	if session.Structure == pi.RECORD && args.Code != pi.ASCII {
+		return constants.ParameterNotImplementedReply, nil
+	}
 	session.Type = args.Code
 	return constants.CommandOkReply, nil
 }
@@ -365,7 +368,10 @@ func (session *controlSession) ModeHandler(args *pi.ModeArgs) (pi.FTPReply, erro
 
 // handle Structure command
 func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPReply, error) {
-	if args.Code != pi.FILE {
+	if args.Code != pi.FILE && args.Code != pi.RECORD {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	if args.Code == pi.RECORD && (session.Type != pi.ASCII || session.Mode != pi.STREAM) {
 		return constants.ParameterNotImplementedReply, nil
 	}
 	session.Structure = args.Code

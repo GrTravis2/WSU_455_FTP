@@ -90,12 +90,16 @@ func TestClientSettings(t *testing.T) {
 						}
 					}
 				}()
+				oldType, oldMode, oldStructure := client.Type, client.Mode, client.Structure
 				err := tc.send(client)
 				if (err != nil) != response.wantErr {
 					t.Errorf("found error %v, expected error: %v", err, response.wantErr)
 				}
 				if errors.Is(err, ErrCommandRejected) != response.rejected {
 					t.Errorf("found error %v, expected command rejection: %v", err, response.rejected)
+				}
+				if response.wantErr && (client.Type != oldType || client.Mode != oldMode || client.Structure != oldStructure) {
+					t.Error("failed setting command changed client state")
 				}
 				if response.wantErr && err != nil && !strings.Contains(err.Error(), response.reply.String()) {
 					t.Errorf("error does not include server reply: %v", err)
@@ -257,6 +261,39 @@ func TestClientLogin(t *testing.T) {
 	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, DUMMPY_PORT)
 	if err != nil {
 		t.Fatalf("error creating new control session: %v", err)
+	}
+	t.Cleanup(func() { client.Close() })
+	if err := client.openConn.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if client.Type != pi.ASCII || client.Mode != pi.STREAM || client.Structure != pi.FILE {
+		t.Fatal("client defaults must be ASCII, Stream, File")
+	}
+	for _, tc := range []struct {
+		name      string
+		send      func() error
+		rejected  bool
+		fileType  pi.TypeCode
+		structure pi.StructureCode
+	}{
+		{"Record", func() error { return client.SetStru(pi.RECORD) }, false, pi.ASCII, pi.RECORD},
+		{"Image under Record", func() error { return client.SetType(pi.IMAGE, pi.NONE, 0) }, true, pi.ASCII, pi.RECORD},
+		{"Block mode", func() error { return client.SetMode(pi.BLOCK) }, true, pi.ASCII, pi.RECORD},
+		{"Page structure", func() error { return client.SetStru(pi.PAGE) }, true, pi.ASCII, pi.RECORD},
+		{"File lowercase", func() error { return client.SetStru('f') }, false, pi.ASCII, pi.FILE},
+		{"Image under File", func() error { return client.SetType(pi.IMAGE, pi.NONE, 0) }, false, pi.IMAGE, pi.FILE},
+		{"Record under Image", func() error { return client.SetStru(pi.RECORD) }, true, pi.IMAGE, pi.FILE},
+		{"ASCII", func() error { return client.SetType(pi.ASCII, pi.NONPRINT, 0) }, false, pi.ASCII, pi.FILE},
+		{"Stream lowercase", func() error { return client.SetMode('s') }, false, pi.ASCII, pi.FILE},
+		{"Record lowercase", func() error { return client.SetStru('r') }, false, pi.ASCII, pi.RECORD},
+	} {
+		err := tc.send()
+		if (err != nil) != tc.rejected || errors.Is(err, ErrCommandRejected) != tc.rejected {
+			t.Fatalf("%s: rejected=%v, error %v", tc.name, tc.rejected, err)
+		}
+		if client.Type != tc.fileType || client.Mode != pi.STREAM || client.Structure != tc.structure {
+			t.Fatalf("%s: client state %c/%c/%c, expected %c/S/%c", tc.name, client.Type, client.Mode, client.Structure, tc.fileType, tc.structure)
+		}
 	}
 	err = client.Quit()
 	if err != nil {
