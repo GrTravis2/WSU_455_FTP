@@ -22,6 +22,7 @@ import (
 
 const ServerIP string = "127.0.0.1"
 const ServerPort string = "5678"
+const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
 
 // start a control session and check cleanup when it ends
 func startControlSession(t *testing.T, session controlSession) func() {
@@ -451,10 +452,10 @@ func RunRetrieveHelper(
 	receiver io.Writer,
 ) (int64, error) {
 	t.Helper()
-	server, client := net.Pipe()
-	defer client.Close()
-	server.SetDeadline(time.Now().Add(3 * time.Second))
-	client.SetDeadline(time.Now().Add(3 * time.Second))
+	serverSideDataConn, clientSideDataConn := net.Pipe()
+	defer clientSideDataConn.Close()
+	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+	clientSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
 
 	type copyResult struct {
 		bytesCopied int64
@@ -463,13 +464,13 @@ func RunRetrieveHelper(
 	endChannel := make(chan copyResult, 1)
 	go func() {
 		// reciever, readError = io.ReadAll(client)
-		n, readError := io.Copy(receiver, client)
-		client.Close()
+		n, readError := io.Copy(receiver, clientSideDataConn)
+		clientSideDataConn.Close()
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := retrieveHelper(server, path, fileType, pi.STREAM, fileStructure)
-	server.Close()
+	helpErr := retrieveHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
 }
@@ -498,7 +499,7 @@ func TestRetrieveHelperSmallFile(t *testing.T) {
 		t.Fatalf("%v error occured", err)
 	}
 	if retrieved != int64(len(testString)) { // cast ok int64 > int
-		t.Fatalf("")
+		t.Fatalf("not all bytes received")
 	}
 	CompareBytesHelper(t, received.Bytes(), testString, "small file")
 }
@@ -513,7 +514,7 @@ func TestRetrieveHelperEmptyFile(t *testing.T) {
 		t.Fatalf("%v error occured", err)
 	}
 	if retrieved != int64(len(testString)) { // cast ok int64 > int
-		t.Fatalf("")
+		t.Fatalf("not all bytes received")
 	}
 	CompareBytesHelper(t, received.Bytes(), testString, "empty file")
 }
@@ -528,7 +529,7 @@ func TestRetrieveHelperBinaryFile(t *testing.T) {
 		t.Fatalf("%v error occured", err)
 	}
 	if retrieved != int64(len(testdata)) { // cast ok int64 > int
-		t.Fatalf("")
+		t.Fatalf("not all bytes received")
 	}
 	CompareBytesHelper(t, received.Bytes(), testdata, "binary file")
 }
@@ -543,7 +544,7 @@ func TestRetrieveHelperLargeFile(t *testing.T) {
 		t.Fatalf("%v error occured", err)
 	}
 	if retrieved != int64(len(testdata)) { // cast ok int64 > int
-		t.Fatalf("")
+		t.Fatalf("not all bytes received")
 	}
 	CompareBytesHelper(t, received.Bytes(), testdata, "large file")
 }
@@ -591,35 +592,47 @@ func TestRetrieveHelperDirectoryPath(t *testing.T) {
 //Unreadable file
 
 // STOR
-func RunStoreHelper(t *testing.T, path string, fileType pi.TypeCode, fileStructure pi.StructureCode, chunks ...[]byte) error {
+func RunStoreHelper(
+	t *testing.T,
+	path string,
+	fileType pi.TypeCode,
+	fileStructure pi.StructureCode,
+	reader io.Reader,
+) (int64, error) {
 	t.Helper()
-	server, client := net.Pipe()
+	serverSideDataConn, clientSideDataConn := net.Pipe()
 
-	client.SetDeadline(time.Now().Add(3 * time.Second))
+	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+	clientSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
 
-	endChannel := make(chan struct{})
+	type copyResult struct {
+		bytesCopied int64
+		err         error
+	}
+	endChannel := make(chan copyResult, 1)
 	go func() {
-		defer close(endChannel) // built-in close: signals the goroutine is done
-		defer client.Close()    // method call: ends the upload
-		for _, chunk := range chunks {
-			if _, err := client.Write(chunk); err != nil {
-				return
-			}
-		}
+		n, readError := io.Copy(clientSideDataConn, reader)
+		clientSideDataConn.Close() // method call: ends the upload
+		endChannel <- copyResult{n, readError}
+		close(endChannel)
 	}()
-	helpErr := storeHelper(server, path, fileType, pi.STREAM, fileStructure)
-	server.Close()
-	<-endChannel
-	return helpErr
+	helpErr := storeHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	serverSideDataConn.Close()
+	result := <-endChannel
+	return result.bytesCopied, errors.Join(result.err, helpErr)
 }
 
 // Small file(WIP)
 func TestStoreHelperSmallFile(t *testing.T) {
 	testString := []byte("test line one\ntest line two\n")
+	reader := bytes.NewBuffer(testString)
 	path := filepath.Join(t.TempDir(), "test.txt")
-	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, reader)
 	if err != nil {
 		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testString)) {
+		t.Fatalf("not all bytes received")
 	}
 	data, readErr := os.ReadFile(path)
 	if readErr != nil {
@@ -630,10 +643,14 @@ func TestStoreHelperSmallFile(t *testing.T) {
 
 // Empty file(WIP)
 func TestStoreHelperEmptyFile(t *testing.T) {
+	testString := bytes.NewBuffer([]byte{})
 	path := filepath.Join(t.TempDir(), "test.txt")
-	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE)
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
 	if err != nil {
 		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testString.Bytes())) {
+		t.Fatalf("not all bytes received")
 	}
 	data, readErr := os.ReadFile(path)
 	if readErr != nil {
@@ -648,9 +665,12 @@ func TestStoreHelperEmptyFile(t *testing.T) {
 func TestStoreHelperBinaryFile(t *testing.T) {
 	testdata := MakePayload(300)
 	path := filepath.Join(t.TempDir(), "test.txt")
-	err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testdata)
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, bytes.NewBuffer(testdata))
 	if err != nil {
 		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testdata)) {
+		t.Fatalf("not all bytes received")
 	}
 	data, readErr := os.ReadFile(path)
 	if readErr != nil {
@@ -717,6 +737,78 @@ func TestRetrieveHelper(t *testing.T) {
 		)
 		if err != nil {
 			t.Fatalf("Retrieve helper failed %v", err)
+		}
+
+		// compare byte length and content (using hash)
+		if receivedSize != expectedSize {
+			t.Fatalf("%s case: expected %d bytes read, found %d",
+				tc.caseName, expectedSize, receivedSize)
+		}
+		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+			t.Fatalf("%s case: received file contents do not match expected!", tc.caseName)
+		}
+	}
+}
+
+func TestStoreHelper(t *testing.T) {
+	var testCases = []struct {
+		inputPath     string
+		fileType      pi.TypeCode
+		fileStructure pi.StructureCode
+		caseName      string
+	}{
+		{"dog1.jpg", pi.IMAGE, pi.FILE, "simple jpg"},
+		{"GoDZILLA.png", pi.IMAGE, pi.FILE, "simple png"},
+		{"german1.txt", pi.ASCII, pi.FILE, "simple txt"},
+		{"technical1.txt", pi.ASCII, pi.FILE, "longer txt"},
+	}
+
+	for _, tc := range testCases {
+		// Open file and compute size and hash to check
+		// against helper later
+		expected := sha256.New()
+		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		srcFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("Failed to open file: %v", err)
+		}
+		expectedSize, err := io.Copy(expected, srcFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reader bytes.Buffer
+		srcFile.Seek(0, io.SeekStart) // reset file
+		_, err = io.Copy(&reader, srcFile)
+		if err != nil {
+			t.Fatalf("unable to read from src file: %v", err)
+		}
+		srcFile.Close()
+
+		// do the same using the helper to test
+		tempFile, err := os.CreateTemp(t.TempDir(), "*-stor")
+		if err != nil {
+			t.Fatalf("failed to create temp file for STOR")
+		}
+		tempFile.Close()
+		receivedSize, err := RunStoreHelper(
+			t,
+			tempFile.Name(),
+			tc.fileType,
+			tc.fileStructure,
+			&reader,
+		)
+		if err != nil {
+			t.Fatalf("Retrieve helper failed %v", err)
+		}
+		received := sha256.New()
+		file, err := os.Open(tempFile.Name())
+		if err != nil {
+			t.Fatalf("failed to open received file")
+		}
+		defer file.Close()
+		_, err = io.Copy(received, file)
+		if err != nil {
+			t.Fatalf("failed to digest received file")
 		}
 
 		// compare byte length and content (using hash)
