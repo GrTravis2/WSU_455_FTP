@@ -4,52 +4,34 @@ package server
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"fmt"
 	"io"
+	"math/rand"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
-	protocolinterpreter "wsu455ftp/ftp/protocolInterpreter"
-	nvtascii "wsu455ftp/telnet/nvt-ascii"
+	"wsu455ftp/ftp/constants"
+	pi "wsu455ftp/ftp/protocolInterpreter"
 )
 
-func TestFTPReplyToString(t *testing.T) {
-	var testCases = []struct {
-		input    FTPReply
-		expected string
-		caseName string
-	}{
-		{makeFTPReply(220, "Service ready"), "220 Service ready\r\n", "220 greeting"},
-		{makeFTPReply(200, "Command okay"), "200 Command okay\r\n", "200 command success"},
-		{makeFTPReply(221, "Service closing control connection"), "221 Service closing control connection\r\n", "221 connection closing"},
-		{makeFTPReply(500, "Syntax error, command unrecognized"), "500 Syntax error, command unrecognized\r\n", "500 error"},
-		{makeFTPReply(501, "Syntax error in parameters or arguments"), "501 Syntax error in parameters or arguments\r\n", "501 error"},
-		{makeFTPReply(502, "Command not implemented"), "502 Command not implemented\r\n", "502 error"},
-	}
-
-	for _, tc := range testCases {
-		actual := tc.input.ToString()
-		if actual != tc.expected {
-			t.Fatalf("%s case: found %q, expected %q", tc.caseName, actual, tc.expected)
-		}
-		b, err := nvtascii.FromString(actual)
-		if err != nil {
-			t.Fatalf("%s case: %v", tc.caseName, err.Error())
-		}
-		if string(b) != tc.expected {
-			t.Fatalf("%s case: found NVT ASCII %q, expected %q", tc.caseName, b, tc.expected)
-		}
-	}
-}
+const ServerIP string = "127.0.0.1"
+const ServerPort string = "5678"
+const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
 
 // start a control session and check cleanup when it ends
-func startControlSession(t *testing.T, conn net.Conn, session controlSession) func() {
+func startControlSession(t *testing.T, session controlSession) func() {
 	t.Helper()
-	active_sessions := map[net.Conn]struct{}{conn: {}}
+	active_sessions := map[net.Conn]struct{}{session.controlConn: {}}
 	var mutex sync.Mutex
 	var wg sync.WaitGroup
 	wg.Add(1)
-	go controlSessionHandler(conn, session, &wg, &mutex, active_sessions)
+	go controlSessionHandler(session, &wg, &mutex, active_sessions)
 	done := make(chan struct{})
 	go func() {
 		wg.Wait()
@@ -69,20 +51,20 @@ func startControlSession(t *testing.T, conn net.Conn, session controlSession) fu
 		}
 	}
 	t.Cleanup(func() {
-		conn.Close()
+		session.controlConn.Close()
 		wait()
 	})
 	return wait
 }
 
-func readControlReply(t *testing.T, reader *bufio.Reader, expected string) {
+func readControlReply(t *testing.T, reader *bufio.Reader, expected string, caseName string) {
 	t.Helper()
 	actual, err := reader.ReadString('\n')
 	if err != nil {
-		t.Fatalf("unable to read reply: %v", err)
+		t.Fatalf("%s case: unable to read reply: %v", caseName, err)
 	}
 	if actual != expected {
-		t.Fatalf("found reply %q, expected %q", actual, expected)
+		t.Fatalf("%s case: found reply %q, expected %q", caseName, actual, expected)
 	}
 }
 
@@ -90,28 +72,36 @@ func TestControlSessionLifecycle(t *testing.T) {
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
-	wait := startControlSession(t, conn, controlSession{})
+	wait := startControlSession(t, makeDefaultControlSession(conn))
 	reader := bufio.NewReader(client)
-	readControlReply(t, reader, "220 Service ready\r\n")
+	readControlReply(t, reader, "220 Service ready\r\n", "service ready greeting")
+	if _, err := io.WriteString(client, "USER user\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	readControlReply(t, reader, constants.UsernameOkReply.String(), "user check")
+	if _, err := io.WriteString(client, "PASS password\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	readControlReply(t, reader, constants.UserLoggedInReply.String(), "pass check")
 
 	// repeated commands show that NOOP leaves the connection open
 	for i := 0; i < 2; i++ {
 		if _, err := io.WriteString(client, "NOOP\r\n"); err != nil {
 			t.Fatal(err)
 		}
-		readControlReply(t, reader, "200 Command okay\r\n")
+		readControlReply(t, reader, "200 Command okay\r\n", "connection open")
 	}
 	// a parsed but unimplemented command must not produce 000
 	if _, err := io.WriteString(client, "USER alice\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	readControlReply(t, reader, "502 Command not implemented\r\n")
+	readControlReply(t, reader, constants.NotLoggedInReply.String(), "user not found")
 
 	// buffered commands after QUIT must not be processed
 	if _, err := io.WriteString(client, "QUIT\r\nNOOP\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	readControlReply(t, reader, "221 Service closing control connection\r\n")
+	readControlReply(t, reader, "221 Service closing control connection\r\n", "commands after quit must not be parsed")
 	if b, err := reader.ReadByte(); err != io.EOF {
 		t.Fatalf("expected EOF after QUIT, found byte %q and error %v", b, err)
 	}
@@ -127,9 +117,9 @@ func TestControlSessionDisconnect(t *testing.T) {
 			if caseName == "before greeting" {
 				client.Close()
 			}
-			wait := startControlSession(t, conn, controlSession{})
+			wait := startControlSession(t, makeDefaultControlSession(conn))
 			if caseName != "before greeting" {
-				readControlReply(t, bufio.NewReader(client), "220 Service ready\r\n")
+				readControlReply(t, bufio.NewReader(client), "220 Service ready\r\n", caseName)
 				if caseName == "partial command" {
 					if _, err := io.WriteString(client, "NOOP\r"); err != nil {
 						t.Fatal(err)
@@ -187,10 +177,10 @@ func TestControlSessionFailedWrite(t *testing.T) {
 			t.Cleanup(func() { client.Close() })
 			client.SetDeadline(time.Now().Add(3 * time.Second))
 			failingConn := &failingWriteConn{Conn: conn, failAt: tc.failAt, short: tc.short}
-			wait := startControlSession(t, failingConn, controlSession{})
+			wait := startControlSession(t, makeDefaultControlSession(failingConn))
 			reader := bufio.NewReader(client)
 			if tc.command != "" {
-				readControlReply(t, reader, "220 Service ready\r\n")
+				readControlReply(t, reader, "220 Service ready\r\n", tc.caseName)
 				if _, err := io.WriteString(client, tc.command); err != nil {
 					t.Fatal(err)
 				}
@@ -207,46 +197,80 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 	conn, client := net.Pipe()
 	t.Cleanup(func() { client.Close() })
 	client.SetDeadline(time.Now().Add(3 * time.Second))
-	wait := startControlSession(t, conn, controlSession{})
+	wait := startControlSession(t, makeDefaultControlSession(conn))
 	reader := bufio.NewReader(client)
-	readControlReply(t, reader, "220 Service ready\r\n")
+	readControlReply(t, reader, "220 Service ready\r\n", "service ready greeting")
+	if _, err := io.WriteString(client, "USER user\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	readControlReply(t, reader, constants.UsernameOkReply.String(), "user check")
+	if _, err := io.WriteString(client, "PASS password\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	readControlReply(t, reader, constants.UserLoggedInReply.String(), "pass check")
 
 	var testCases = []struct {
-		command string
-		reply   string
+		command  string
+		reply    string
+		caseName string
 	}{
-		{"UNKNOWN", "500 Syntax error, command unrecognized\r\n"},
-		{"TYPE X", "501 Syntax error in parameters or arguments\r\n"},
-		{"MODE X", "501 Syntax error in parameters or arguments\r\n"},
-		{"STRU X", "501 Syntax error in parameters or arguments\r\n"},
-		{"PORT 1,2,3", "501 Syntax error in parameters or arguments\r\n"},
-		{"USER", "501 Syntax error in parameters or arguments\r\n"},
-		{"NOOP extra", "501 Syntax error in parameters or arguments\r\n"},
-		{"QUIT extra", "501 Syntax error in parameters or arguments\r\n"},
-		{"USER alice", "502 Command not implemented\r\n"},
-		{"PASS secret", "502 Command not implemented\r\n"},
-		{"TYPE A", "502 Command not implemented\r\n"},
-		{"TYPE E N", "502 Command not implemented\r\n"},
-		{"TYPE I", "502 Command not implemented\r\n"},
-		{"TYPE L 8", "502 Command not implemented\r\n"},
-		{"MODE S", "502 Command not implemented\r\n"},
-		{"STRU F", "502 Command not implemented\r\n"},
-		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n"},
-		{"RETR report.txt", "502 Command not implemented\r\n"},
-		{"STOR report.txt", "502 Command not implemented\r\n"},
+		{"UNKNOWN", "500 Syntax error, command unrecognized\r\n", "unknown cmd"},
+		{"TYPE X", "501 Syntax error in parameters or arguments\r\n", "basic type"},
+		{"MODE X", "501 Syntax error in parameters or arguments\r\n", "basic mode"},
+		{"STRU X", "501 Syntax error in parameters or arguments\r\n", "basic stru"},
+		{"PORT 1,2,3", "501 Syntax error in parameters or arguments\r\n", "basic port"},
+		{"USER", "501 Syntax error in parameters or arguments\r\n", "user no args"},
+		{"NOOP extra", "501 Syntax error in parameters or arguments\r\n", "noop extra args"},
+		{"QUIT extra", "501 Syntax error in parameters or arguments\r\n", "quit extra args"},
+		{"USER alice", fmt.Sprintf("%d %s\r\n", constants.NotLoggedInReply.Code, constants.NotLoggedInReply.Msg), "user not found"},
+		{"PASS secret", "530 Login failed. PASS command must follow a USER command\r\n", "pass not recognized"},
+		{"TYPE I", "200 Command okay\r\n", "TYPE I"},
+		{"TYPE A", "200 Command okay\r\n", "TYPE A"},
+		{"type a n", "200 Command okay\r\n", "type a n"},
+		{"type i", "200 Command okay\r\n", "type i"},
+		{"TYPE A T", "504 Command not implemented for that parameter\r\n", "TYPE A T"},
+		{"TYPE A C", "504 Command not implemented for that parameter\r\n", "TYPE A C"},
+		{"TYPE E", "504 Command not implemented for that parameter\r\n", "TYPE E"},
+		{"TYPE E N", "504 Command not implemented for that parameter\r\n", "TYPE E N"},
+		{"TYPE E T", "504 Command not implemented for that parameter\r\n", "TYPE E T"},
+		{"TYPE E C", "504 Command not implemented for that parameter\r\n", "TYPE E C"},
+		{"TYPE L 8", "504 Command not implemented for that parameter\r\n", "TYPE L 8"},
+		{"TYPE L 16", "504 Command not implemented for that parameter\r\n", "TYPE L 16"},
+		{"TYPE", "501 Syntax error in parameters or arguments\r\n", "TYPE"},
+		{"TYPE A X", "501 Syntax error in parameters or arguments\r\n", "TYPE A X"},
+		{"TYPE A N 8", "501 Syntax error in parameters or arguments\r\n", "TYPE A extra byte size"},
+		{"TYPE E N 8", "501 Syntax error in parameters or arguments\r\n", "TYPE E extra byte size"},
+		{"TYPE I extra", "501 Syntax error in parameters or arguments\r\n", "TYPE I extra"},
+		{"TYPE L", "501 Syntax error in parameters or arguments\r\n", "TYPE L"},
+		{"TYPE L 0", "501 Syntax error in parameters or arguments\r\n", "TYPE L 0"},
+		{"TYPE L 8 N", "501 Syntax error in parameters or arguments\r\n", "TYPE L extra format"},
+		{"TYPE L 256", "501 Syntax error in parameters or arguments\r\n", "TYPE L invalid byte size"},
+		{"MODE S", "200 Command okay\r\n", "MODE S"},
+		{"mode s", "200 Command okay\r\n", "mode s"},
+		{"MODE B", "504 Command not implemented for that parameter\r\n", "MODE B"},
+		{"MODE C", "504 Command not implemented for that parameter\r\n", "MODE C"},
+		{"MODE", "501 Syntax error in parameters or arguments\r\n", "MODE"},
+		{"MODE S extra", "501 Syntax error in parameters or arguments\r\n", "MODE S extra"},
+		{"STRU F", "200 Command okay\r\n", "STRU F"},
+		{"stru f", "200 Command okay\r\n", "stru f"},
+		{"STRU R", "504 Command not implemented for that parameter\r\n", "STRU R"},
+		{"STRU P", "504 Command not implemented for that parameter\r\n", "STRU P"},
+		{"STRU", "501 Syntax error in parameters or arguments\r\n", "STRU"},
+		{"STRU F extra", "501 Syntax error in parameters or arguments\r\n", "STRU F extra"},
+		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
 	}
 	for _, tc := range testCases {
 		// the next command must work even when both arrive in one write
 		if _, err := io.WriteString(client, tc.command+"\r\nNOOP\r\n"); err != nil {
 			t.Fatal(err)
 		}
-		readControlReply(t, reader, tc.reply)
-		readControlReply(t, reader, "200 Command okay\r\n")
+		readControlReply(t, reader, tc.reply, tc.caseName)
+		readControlReply(t, reader, "200 Command okay\r\n", tc.caseName)
 	}
 	if _, err := io.WriteString(client, "QUIT\r\n"); err != nil {
 		t.Fatal(err)
 	}
-	readControlReply(t, reader, "221 Service closing control connection\r\n")
+	readControlReply(t, reader, "221 Service closing control connection\r\n", "quit session closes connection")
 	if b, err := reader.ReadByte(); err != io.EOF {
 		t.Fatalf("expected EOF after QUIT, found byte %q and error %v", b, err)
 	}
@@ -255,17 +279,547 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 
 func TestControlSessionHandlers(t *testing.T) {
 	session := controlSession{
-		Path: "/files", Type: protocolinterpreter.ASCII,
-		Mode: protocolinterpreter.STREAM, Structure: protocolinterpreter.FILE,
+		Path: "/files", Type: pi.ASCII,
+		Mode: pi.STREAM, Structure: pi.FILE,
 	}
 	expected := session
-	reply, err := session.RouteHandler(&protocolinterpreter.FTPCommand{Token: protocolinterpreter.NOOP})
-	if err != nil || reply.ToString() != "200 Command okay\r\n" || session != expected {
+	reply, err := session.RouteHandler(&pi.FTPCommand{Token: pi.NOOP})
+	if err != nil || reply.String() != "200 Command okay\r\n" || !ControlSessionsMatch(&session, &expected) {
 		t.Fatalf("NOOP changed state or returned an unexpected result: %#v, %v, %#v", reply, err, session)
 	}
-	reply, err = session.RouteHandler(&protocolinterpreter.FTPCommand{Token: protocolinterpreter.QUIT})
+	reply, err = session.RouteHandler(&pi.FTPCommand{Token: pi.QUIT})
 	expected.Done = true
-	if err != nil || reply.ToString() != "221 Service closing control connection\r\n" || session != expected {
+	if err != nil || reply.String() != "221 Service closing control connection\r\n" || !ControlSessionsMatch(&session, &expected) {
 		t.Fatalf("QUIT did not finish session correctly: %#v, %v, %#v", reply, err, session)
+	}
+}
+
+func TestTypeHandler(t *testing.T) {
+	var testCases = []struct {
+		command  string
+		code     uint32
+		expected pi.TypeCode
+		caseName string
+	}{
+		{"TYPE A", 200, pi.ASCII, "ASCII default format"},
+		{"TYPE A N", 200, pi.ASCII, "ASCII Non-print"},
+		{"TYPE I", 200, pi.IMAGE, "Image"},
+		{"TYPE A T", 504, pi.IMAGE, "ASCII Telnet"},
+		{"TYPE A C", 504, pi.IMAGE, "ASCII carriage control"},
+		{"TYPE E N", 504, pi.IMAGE, "EBCDIC Non-print"},
+		{"TYPE E T", 504, pi.IMAGE, "EBCDIC Telnet"},
+		{"TYPE E C", 504, pi.IMAGE, "EBCDIC carriage control"},
+		{"TYPE L 8", 504, pi.IMAGE, "Local 8"},
+		{"TYPE L 16", 504, pi.IMAGE, "Local 16"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			if tc.code == 200 && tc.expected == pi.IMAGE {
+				session.Type = pi.ASCII
+			}
+			expected := session
+			expected.Type = tc.expected
+			cmds, err := pi.Interpret(tc.command + "\r\n")
+			if err != nil || len(cmds) != 1 {
+				t.Fatalf("unable to interpret %q: %v", tc.command, err)
+			}
+			reply, err := session.RouteHandler(&cmds[0])
+			if err != nil || reply.Code != tc.code ||
+				session.Path != expected.Path || session.Type != expected.Type ||
+				session.Mode != expected.Mode || session.Structure != expected.Structure ||
+				session.Done != expected.Done || len(session.MockDB) != 1 ||
+				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				t.Fatalf("unexpected TYPE result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
+			}
+		})
+	}
+}
+
+func TestModeHandler(t *testing.T) {
+	var testCases = []struct {
+		command  string
+		code     uint32
+		expected pi.ModeCode
+		caseName string
+	}{
+		{"MODE S", 200, pi.STREAM, "Stream"},
+		{"MODE B", 504, pi.STREAM, "Block"},
+		{"MODE C", 504, pi.STREAM, "Compressed"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			if tc.code == 200 {
+				session.Mode = pi.BLOCK
+			}
+			expected := session
+			expected.Mode = tc.expected
+			cmds, err := pi.Interpret(tc.command + "\r\n")
+			if err != nil || len(cmds) != 1 {
+				t.Fatalf("unable to interpret %q: %v", tc.command, err)
+			}
+			reply, err := session.RouteHandler(&cmds[0])
+			if err != nil || reply.Code != tc.code ||
+				session.Path != expected.Path || session.Type != expected.Type ||
+				session.Mode != expected.Mode || session.Structure != expected.Structure ||
+				session.Done != expected.Done || len(session.MockDB) != 1 ||
+				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				t.Fatalf("unexpected MODE result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
+			}
+		})
+	}
+}
+
+func TestStructureHandler(t *testing.T) {
+	var testCases = []struct {
+		command  string
+		code     uint32
+		expected pi.StructureCode
+		caseName string
+	}{
+		{"STRU F", 200, pi.FILE, "File"},
+		{"STRU R", 504, pi.FILE, "Record"},
+		{"STRU P", 504, pi.FILE, "Page"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			session := controlSession{Path: "/files", Type: pi.IMAGE, Mode: pi.STREAM, Structure: pi.FILE, MockDB: map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS}}
+			if tc.code == 200 {
+				session.Structure = pi.RECORD
+			}
+			expected := session
+			expected.Structure = tc.expected
+			cmds, err := pi.Interpret(tc.command + "\r\n")
+			if err != nil || len(cmds) != 1 {
+				t.Fatalf("unable to interpret %q: %v", tc.command, err)
+			}
+			reply, err := session.RouteHandler(&cmds[0])
+			if err != nil || reply.Code != tc.code ||
+				session.Path != expected.Path || session.Type != expected.Type ||
+				session.Mode != expected.Mode || session.Structure != expected.Structure ||
+				session.Done != expected.Done || len(session.MockDB) != 1 ||
+				session.MockDB[constants.DEFAULT_USER] != constants.DEFAULT_PASS {
+				t.Fatalf("unexpected STRU result: %#v, %v, session %#v, expected %#v", reply, err, session, expected)
+			}
+		})
+	}
+}
+
+// Testing Helpers
+
+// Compare two control sessions, return true if all values outside of the mock
+// database map are the same, false otherwise.
+func ControlSessionsMatch(lhs *controlSession, rhs *controlSession) bool {
+	return lhs.Path == rhs.Path &&
+		lhs.Type == rhs.Type &&
+		lhs.Mode == rhs.Mode &&
+		lhs.Structure == rhs.Structure &&
+		lhs.Done == rhs.Done
+}
+
+// Temp file Helper
+func TempFileHelper(t *testing.T, data []byte) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.txt")
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// payloadGen
+func MakePayload(size int) []byte {
+	rng := rand.New(rand.NewSource(1))
+	data := make([]byte, size)
+	rng.Read(data)
+	if size >= 4 {
+		data[0] = '\r'
+		data[1] = '\n'
+		data[2] = 0
+		data[size-1] = 0xFF
+	}
+	return data
+}
+
+// run-retrieve Helper
+// this will connect a fake client to the retrievehelper
+func RunRetrieveHelper(
+	t *testing.T,
+	path string,
+	fileType pi.TypeCode,
+	fileStructure pi.StructureCode,
+	receiver io.Writer,
+) (int64, error) {
+	t.Helper()
+	serverSideDataConn, clientSideDataConn := net.Pipe()
+	defer clientSideDataConn.Close()
+	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+	clientSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	type copyResult struct {
+		bytesCopied int64
+		err         error
+	}
+	endChannel := make(chan copyResult, 1)
+	go func() {
+		// reciever, readError = io.ReadAll(client)
+		n, readError := io.Copy(receiver, clientSideDataConn)
+		clientSideDataConn.Close()
+		endChannel <- copyResult{n, readError}
+		close(endChannel)
+	}()
+	helpErr := retrieveHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	serverSideDataConn.Close()
+	result := <-endChannel
+	return result.bytesCopied, errors.Join(result.err, helpErr)
+}
+
+// helper to check that the bytes recieved match the bytes expected
+// on a missmatch it will report where they differ without printing the contents
+func CompareBytesHelper(t *testing.T, recieved []byte, wanted []byte, caseFail string) {
+	t.Helper()
+	if bytes.Equal(recieved, wanted) {
+		return
+	}
+	counter := 0
+	for counter < len(recieved) && counter < len(wanted) && recieved[counter] == wanted[counter] {
+		counter++
+	}
+	t.Fatalf("%s Case: recieved %d total bytes, wanted %d byte amount, first mismatch occured at index %d", caseFail, len(recieved), len(wanted), counter)
+}
+
+// this test is for verifying retrieve is able to retrieve a small file properly.
+func TestRetrieveHelperSmallFile(t *testing.T) {
+	testString := []byte("test line one\ntest line two\n")
+	var received bytes.Buffer
+	path := TempFileHelper(t, testString)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err != nil {
+		t.Fatalf("%v error occured", err)
+	}
+	if retrieved != int64(len(testString)) { // cast ok int64 > int
+		t.Fatalf("not all bytes received")
+	}
+	CompareBytesHelper(t, received.Bytes(), testString, "small file")
+}
+
+// this test is for verifying that an empty file is retrieved as zero bytes
+func TestRetrieveHelperEmptyFile(t *testing.T) {
+	testString := []byte("")
+	var received bytes.Buffer
+	path := TempFileHelper(t, testString)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err != nil {
+		t.Fatalf("%v error occured", err)
+	}
+	if retrieved != int64(len(testString)) { // cast ok int64 > int
+		t.Fatalf("not all bytes received")
+	}
+	CompareBytesHelper(t, received.Bytes(), testString, "empty file")
+}
+
+// this test is for verifying that binary data is loading, this includes \r, \n, NUL, and 0xFF is retrieved byte for byte.
+func TestRetrieveHelperBinaryFile(t *testing.T) {
+	testdata := MakePayload(300)
+	var received bytes.Buffer
+	path := TempFileHelper(t, testdata)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err != nil {
+		t.Fatalf("%v error occured", err)
+	}
+	if retrieved != int64(len(testdata)) { // cast ok int64 > int
+		t.Fatalf("not all bytes received")
+	}
+	CompareBytesHelper(t, received.Bytes(), testdata, "binary file")
+}
+
+// this test is for verifying that the retrievehelper is able to process large files.
+func TestRetrieveHelperLargeFile(t *testing.T) {
+	testdata := MakePayload(4*1024*1024 + 133)
+	var received bytes.Buffer
+	path := TempFileHelper(t, testdata)
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err != nil {
+		t.Fatalf("%v error occured", err)
+	}
+	if retrieved != int64(len(testdata)) { // cast ok int64 > int
+		t.Fatalf("not all bytes received")
+	}
+	CompareBytesHelper(t, received.Bytes(), testdata, "large file")
+}
+
+// Verifies that retrieving a file that does not exist will return not found and sends nothing over the connection.
+func TestRetrieveHelperMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "does-not-exist.txt")
+	var received bytes.Buffer
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err == nil {
+		t.Fatalf("Expected an error for a missing file, found nil")
+	}
+	if !errors.Is(err, constants.ErrFileNotFound) {
+		t.Fatalf("Expected ErrFileNotFound, found %v", err)
+	}
+	if retrieved != 0 {
+		t.Fatalf("Expected no bytes sent, found %d", retrieved)
+	}
+}
+
+// Verifies that retrieving the directory returns ERRFileNotFound and sends nothing
+func TestRetrieveHelperDirectoryPath(t *testing.T) {
+	path := t.TempDir()
+	var received bytes.Buffer
+	retrieved, err := RunRetrieveHelper(t, path, pi.IMAGE, pi.FILE, &received)
+	if err == nil {
+		t.Fatalf("Expected an error for a directory, found nil")
+	}
+	if !errors.Is(err, constants.ErrFileNotFound) {
+		t.Fatalf("Expected ErrFileNotFound, found %v", err)
+	}
+	if retrieved != 0 {
+		t.Fatalf("Expected no bytes sent, found %d", retrieved)
+	}
+}
+
+// func TestRetrieveHelperUnreadableFile(t *testing.T){
+// 	if runtime.G00S == "windows" || os.Geteuid() == 0 {
+// 		t.Skip
+// 	}
+// }
+
+//RETR
+//ASCII File (Done for now)
+//Unreadable file
+
+// STOR
+func RunStoreHelper(
+	t *testing.T,
+	path string,
+	fileType pi.TypeCode,
+	fileStructure pi.StructureCode,
+	reader io.Reader,
+) (int64, error) {
+	t.Helper()
+	serverSideDataConn, clientSideDataConn := net.Pipe()
+
+	serverSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+	clientSideDataConn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	type copyResult struct {
+		bytesCopied int64
+		err         error
+	}
+	endChannel := make(chan copyResult, 1)
+	go func() {
+		n, readError := io.Copy(clientSideDataConn, reader)
+		clientSideDataConn.Close() // method call: ends the upload
+		endChannel <- copyResult{n, readError}
+		close(endChannel)
+	}()
+	helpErr := storeHelper(serverSideDataConn, path, fileType, pi.STREAM, fileStructure)
+	serverSideDataConn.Close()
+	result := <-endChannel
+	return result.bytesCopied, errors.Join(result.err, helpErr)
+}
+
+// Small file(WIP)
+func TestStoreHelperSmallFile(t *testing.T) {
+	testString := []byte("test line one\ntest line two\n")
+	reader := bytes.NewBuffer(testString)
+	path := filepath.Join(t.TempDir(), "test.txt")
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, reader)
+	if err != nil {
+		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testString)) {
+		t.Fatalf("not all bytes received")
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("Stored file could not be read:%v ", readErr)
+	}
+	CompareBytesHelper(t, data, testString, "small file")
+}
+
+// Empty file(WIP)
+func TestStoreHelperEmptyFile(t *testing.T) {
+	testString := bytes.NewBuffer([]byte{})
+	path := filepath.Join(t.TempDir(), "test.txt")
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, testString)
+	if err != nil {
+		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testString.Bytes())) {
+		t.Fatalf("not all bytes received")
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("Stored file could not be read:%v ", readErr)
+	}
+	if len(data) != 0 {
+		t.Fatalf("Expected empty file, found %d bytes", len(data))
+	}
+}
+
+// Binary file(WIP)
+func TestStoreHelperBinaryFile(t *testing.T) {
+	testdata := MakePayload(300)
+	path := filepath.Join(t.TempDir(), "test.txt")
+	sentBytes, err := RunStoreHelper(t, path, pi.IMAGE, pi.FILE, bytes.NewBuffer(testdata))
+	if err != nil {
+		t.Fatalf("StoreHelper returned an error: %v", err)
+	}
+	if sentBytes != int64(len(testdata)) {
+		t.Fatalf("not all bytes received")
+	}
+	data, readErr := os.ReadFile(path)
+	if readErr != nil {
+		t.Fatalf("Stored file could not be read:%v ", readErr)
+	}
+	CompareBytesHelper(t, data, testdata, "binary file")
+}
+
+//ASCII file(WIP)
+// func TestStoreHelperASCIIFile(t *testing.T) {
+//     testdata := []byte("test line one\ntest line two\n")
+//     path := filepath.Join(t.TempDir(), "test.txt")
+//     err := RunStoreHelper(t, path, pi.ASCII, pi.FILE, testdata)
+//     if err != nil {
+//         t.Fatalf("StoreHelper returned an error: %v", err)
+//     }
+//     data, readErr := os.ReadFile(path)
+//     if readErr != nil {
+//         t.Fatalf("Stored file could not be read:%v ", readErr)
+//     }
+//     CompareBytesHelper(t, data, testdata, "ASCII file")
+// }
+//Large file(WIP)
+//Overwrite existing file(WIP)
+//Invalid destination(WIP)
+
+func TestRetrieveHelper(t *testing.T) {
+	var testCases = []struct {
+		inputPath     string
+		fileType      pi.TypeCode
+		fileStructure pi.StructureCode
+		caseName      string
+	}{
+		{"dog1.jpg", pi.IMAGE, pi.FILE, "simple jpg"},
+		{"GoDZILLA.png", pi.IMAGE, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.FILE, "high quality gif"},
+		{"german1.txt", pi.ASCII, pi.FILE, "simple txt"},
+		{"technical1.txt", pi.ASCII, pi.FILE, "longer txt"},
+	}
+
+	for _, tc := range testCases {
+		// Open file and compute size and hash to check
+		// against helper later
+		expected := sha256.New()
+		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		srcFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
+		}
+		expectedSize, err := io.Copy(expected, srcFile)
+		srcFile.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// do the same using the helper to test
+		received := sha256.New()
+		receivedSize, err := RunRetrieveHelper(
+			t,
+			path,
+			tc.fileType,
+			tc.fileStructure,
+			received,
+		)
+		if err != nil {
+			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
+		}
+
+		// compare byte length and content (using hash)
+		if receivedSize != expectedSize {
+			t.Fatalf("%s case: expected %d bytes read, found %d",
+				tc.caseName, expectedSize, receivedSize)
+		}
+		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+			t.Fatalf("%s case: received file contents do not match expected!",
+				tc.caseName)
+		}
+	}
+}
+
+func TestStoreHelper(t *testing.T) {
+	var testCases = []struct {
+		inputPath     string
+		fileType      pi.TypeCode
+		fileStructure pi.StructureCode
+		caseName      string
+	}{
+		{"dog1.jpg", pi.IMAGE, pi.FILE, "simple jpg"},
+		{"GoDZILLA.png", pi.IMAGE, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.FILE, "high quality gif"},
+		{"german1.txt", pi.ASCII, pi.FILE, "simple txt"},
+		{"technical1.txt", pi.ASCII, pi.FILE, "longer txt"},
+	}
+
+	for _, tc := range testCases {
+		// Open file and compute size and hash to check
+		// against helper later
+		expected := sha256.New()
+		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		srcFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
+		}
+		expectedSize, err := io.Copy(expected, srcFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var reader bytes.Buffer
+		srcFile.Seek(0, io.SeekStart) // reset file
+		_, err = io.Copy(&reader, srcFile)
+		if err != nil {
+			t.Fatalf("%s case: unable to read from src file: %v", tc.caseName, err)
+		}
+		srcFile.Close()
+
+		// do the same using the helper to test
+		tempFile, err := os.CreateTemp(t.TempDir(), "*-stor")
+		if err != nil {
+			t.Fatalf("%s case: failed to create temp file for STOR", tc.caseName)
+		}
+		tempFile.Close()
+		receivedSize, err := RunStoreHelper(
+			t,
+			tempFile.Name(),
+			tc.fileType,
+			tc.fileStructure,
+			&reader,
+		)
+		if err != nil {
+			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
+		}
+		received := sha256.New()
+		file, err := os.Open(tempFile.Name())
+		if err != nil {
+			t.Fatalf("%s case: failed to open received file", tc.caseName)
+		}
+		defer file.Close()
+		_, err = io.Copy(received, file)
+		if err != nil {
+			t.Fatalf("%s case: failed to digest received file", tc.caseName)
+		}
+
+		// compare byte length and content (using hash)
+		if receivedSize != expectedSize {
+			t.Fatalf("%s case: expected %d bytes read, found %d",
+				tc.caseName, expectedSize, receivedSize)
+		}
+		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+			t.Fatalf("%s case: received file contents do not match expected!", tc.caseName)
+		}
 	}
 }

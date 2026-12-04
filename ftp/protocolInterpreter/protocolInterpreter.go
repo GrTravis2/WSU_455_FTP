@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
+	"regexp"
 	"strconv"
 	"strings"
+	nvtascii "wsu455ftp/telnet/nvt-ascii"
 )
 
 // FTP Command Enum Type
@@ -28,6 +30,7 @@ const (
 	RETR                     // RETR <path-name ::= string>
 	STOR                     //	STOR <path-name ::= string>
 	NOOP                     // NOOP
+	PASV                     // PASV
 )
 
 // Implement Stringer interface for enum pretty printing
@@ -53,27 +56,69 @@ func (t FTPTokenType) String() string {
 		return "STOR"
 	case NOOP:
 		return "NOOP"
+	case PASV:
+		return "PASV"
 	default:
 		log.Panicf("missing Stringer for token %v, please add it!", uint(t))
 		return ""
 	}
 }
 
+type FTPArgs fmt.Stringer
+
 type FTPCommand struct {
 	Token FTPTokenType
-	Args  any
+	Args  FTPArgs
 }
 
-/* Standard Type Args */
+// NOTE: this function just converts to string, does not handle
+// formatting such as adding CRLF
+func (cmd FTPCommand) String() string {
+	if cmd.Args == nil {
+		return fmt.Sprintf("%s", cmd.Token.String())
+	}
+	return fmt.Sprintf("%s %s", cmd.Token.String(), cmd.Args.String())
+}
+
+/* Standard Type Args
+NOTE: All args must satisfy stringer interface
+so they may be easily converted into bytes for transmission
+*/
 
 type UserArgs struct{ Username string }
-type PassArgs struct{ Pasword string }
+
+func (arg UserArgs) String() string {
+	return arg.Username
+}
+
+type PassArgs struct{ Password string }
+
+func (arg PassArgs) String() string {
+	return arg.Password
+}
+
 type PortArgs struct {
 	Ip   netip.Addr
 	Port uint16
 }
+
+func (arg PortArgs) String() string {
+	host_ip := strings.ReplaceAll(arg.Ip.String(), ".", ",")
+	host_port := fmt.Sprintf("%d,%d", arg.Port>>8, arg.Port&0xff)
+	return host_ip + "," + host_port
+}
+
 type RetrArgs struct{ Path string }
+
+func (arg RetrArgs) String() string {
+	return arg.Path
+}
+
 type StorArgs struct{ Path string }
+
+func (arg StorArgs) String() string {
+	return arg.Path
+}
 
 /* Code Args - They have finite set of chars */
 
@@ -92,6 +137,19 @@ type TypeArgs struct {
 	ByteSize uint8 // logical byte size, only relevant if Format is LOCAL
 }
 
+func (arg TypeArgs) String() string {
+	var s string
+	switch arg.Code {
+	case ASCII, EBCDIC:
+		s = string(arg.Code) + " " + string(arg.Format)
+	case IMAGE:
+		s = string(arg.Code)
+	case LOCAL:
+		s = fmt.Sprintf("%s %d", string(arg.Code), arg.ByteSize)
+	}
+	return s
+}
+
 type ModeCode byte
 
 const (
@@ -102,6 +160,10 @@ const (
 
 type ModeArgs struct{ Code ModeCode }
 
+func (arg ModeArgs) String() string {
+	return string(arg.Code)
+}
+
 type FormatCode byte
 
 const (
@@ -110,8 +172,6 @@ const (
 	CARRIAGE FormatCode = 'C'
 	NONE     FormatCode = '\x00' // IMAGE has not format type, use NULL
 )
-
-type FormArgs struct{ Code FormatCode }
 
 type StructureCode byte
 
@@ -122,6 +182,10 @@ const (
 )
 
 type StructureArgs struct{ Code StructureCode }
+
+func (arg StructureArgs) String() string {
+	return string(arg.Code)
+}
 
 var CMDMAPPING = map[string]FTPCommand{
 	"USER": {USER, UserArgs{}},
@@ -134,6 +198,7 @@ var CMDMAPPING = map[string]FTPCommand{
 	"RETR": {RETR, RetrArgs{}},
 	"STOR": {STOR, StorArgs{}},
 	"NOOP": {NOOP, nil},
+	"PASV": {PASV, nil},
 }
 
 // parse errors which the server can turn into FTP replies
@@ -175,7 +240,7 @@ func parse(words []string) ([]FTPCommand, error) {
 		// if parsing a command with args
 		var parsedCmd FTPCommand
 		var err error
-		if cmd.Token != QUIT && cmd.Token != NOOP {
+		if cmd.Args != nil { // if cmd has args
 			if len(args) == 0 {
 				return []FTPCommand{}, missingRequiredArgError(cmd.Token, args)
 			}
@@ -367,23 +432,83 @@ func missingRequiredArgError(token FTPTokenType, args string) error {
 	return fmt.Errorf(fmtString, ErrInvalidArguments, token, args)
 }
 
-/* Private helpers for creating FTPCommands, it will help keep things more concise for testing */
+/* Helpers for creating FTPCommands, it will help keep things more concise for testing */
 
-func makeUserCmd(user string) FTPCommand { return FTPCommand{USER, UserArgs{user}} }
-func makePassCmd(pass string) FTPCommand { return FTPCommand{PASS, PassArgs{pass}} }
-func makeQuitCmd() FTPCommand            { return FTPCommand{QUIT, nil} }
-func makePortCmd(ip string, port uint16) FTPCommand {
+func MakeUserCmd(user string) FTPCommand { return FTPCommand{USER, UserArgs{user}} }
+func MakePassCmd(pass string) FTPCommand { return FTPCommand{PASS, PassArgs{pass}} }
+func MakeQuitCmd() FTPCommand            { return FTPCommand{QUIT, nil} }
+func MakePortCmd(ip string, port uint16) FTPCommand {
 	addr, err := netip.ParseAddr(ip)
 	if err != nil {
 		log.Panicf("unable to parse ip addr '%s' into IPv4", ip)
 	}
 	return FTPCommand{PORT, PortArgs{addr, port}}
 }
-func makeTypeCmd(typeCode TypeCode, formatCode FormatCode, byteSize uint8) FTPCommand {
+func MakeTypeCmd(typeCode TypeCode, formatCode FormatCode, byteSize uint8) FTPCommand {
 	return FTPCommand{TYPE, TypeArgs{typeCode, formatCode, byteSize}}
 }
-func makeModeCmd(code ModeCode) FTPCommand      { return FTPCommand{MODE, ModeArgs{code}} }
-func makeStruCmd(code StructureCode) FTPCommand { return FTPCommand{STRU, StructureArgs{code}} }
-func makeRetrCmd(path string) FTPCommand        { return FTPCommand{RETR, RetrArgs{path}} }
-func makeStorCmd(path string) FTPCommand        { return FTPCommand{STOR, StorArgs{path}} }
-func makeNOOPCmd() FTPCommand                   { return FTPCommand{NOOP, nil} }
+func MakeModeCmd(code ModeCode) FTPCommand      { return FTPCommand{MODE, ModeArgs{code}} }
+func MakeStruCmd(code StructureCode) FTPCommand { return FTPCommand{STRU, StructureArgs{code}} }
+func MakeRetrCmd(path string) FTPCommand        { return FTPCommand{RETR, RetrArgs{path}} }
+func MakeStorCmd(path string) FTPCommand        { return FTPCommand{STOR, StorArgs{path}} }
+func MakeNOOPCmd() FTPCommand                   { return FTPCommand{NOOP, nil} }
+func MakePASVCmd() FTPCommand                   { return FTPCommand{PASV, nil} }
+
+// FTP Replies
+type FTPReply struct {
+	Code uint32
+	Msg  string
+}
+
+func (reply FTPReply) String() string {
+	return fmt.Sprintf("%d %s%s", reply.Code, reply.Msg, nvtascii.CRLF)
+}
+
+// Parse a single FTP reply string into an FTPReply struct
+func ParseFTPReply(msg string) (FTPReply, error) {
+	rawCode, text, sepFound := strings.Cut(strings.TrimSpace(msg), " ")
+	if !sepFound {
+		return FTPReply{}, fmt.Errorf("FTP Reply does not match expected format: %s", msg)
+	}
+	var reply FTPReply
+	var parsedCode uint64
+
+	parsedCode, err := strconv.ParseUint(rawCode, 10, 32)
+	if err != nil {
+		return FTPReply{}, fmt.Errorf("Error parsing reply code: %v", err)
+	}
+	reply.Code = uint32(parsedCode) // parseUint checks for uint32
+	reply.Msg = text
+
+	return reply, nil
+}
+
+// helper for creating FTP replies
+func MakeFTPReply(code uint32, msg string) FTPReply {
+	return FTPReply{Code: code, Msg: msg}
+}
+
+// Special case for Passive mode reply which gives data conn info
+func MakeFTPPasvReply(arg PortArgs) FTPReply {
+	return FTPReply{227, fmt.Sprintf("Entering Passive Mode (%s)", arg.String())}
+}
+
+// Special PASV reply contains port args to be used in establishing data connection
+func ParseFTPPasvReply(reply FTPReply) (PortArgs, error) {
+	if reply.Code != 227 {
+		return PortArgs{}, fmt.Errorf("PASV reply must have code 227, found %d", reply.Code)
+	}
+	re := regexp.MustCompile(`\((.*)\)`) // capture all contents in the parens
+	match := re.FindStringSubmatch(reply.Msg)
+	if match == nil {
+		return PortArgs{}, fmt.Errorf("PASV reply must have PORT args wrapped in parentheses, found %s", reply.Msg)
+	}
+
+	arg, err := parsePort(match[1])
+	if err != nil {
+		return PortArgs{}, err
+	}
+	portArg, _ := arg.Args.(PortArgs)
+
+	return portArg, nil
+}

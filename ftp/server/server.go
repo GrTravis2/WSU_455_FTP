@@ -8,28 +8,59 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"os/signal"
 	"sync"
-	protocolinterpreter "wsu455ftp/ftp/protocolInterpreter"
-	nvtascii "wsu455ftp/telnet/nvt-ascii"
+	"time"
+	"wsu455ftp/ftp/common"
+	"wsu455ftp/ftp/constants"
+	pi "wsu455ftp/ftp/protocolInterpreter"
 )
-
-const DEFAULT_CONTROL_PORT string = "21"
-const DEFAULT_DATA_PORT string = "20"
 
 // Session state used to apply commands
 type controlSession struct {
-	Path      string
-	Type      protocolinterpreter.TypeCode
-	Mode      protocolinterpreter.ModeCode
-	Structure protocolinterpreter.StructureCode
-	Done      bool
+	controlConn      net.Conn
+	dataConnListener net.Listener
+	Path             string
+	Type             pi.TypeCode
+	Mode             pi.ModeCode
+	Structure        pi.StructureCode
+	Done             bool
+	MockDB           map[string]string
+	dataChan         chan transferJob
+}
+
+type transferJob struct {
+	fileOp   pi.FTPTokenType
+	filePath string
+	reply    pi.FTPReply
+}
+
+func makeDefaultControlSession(
+	controlConn net.Conn,
+) controlSession {
+	return controlSession{
+		controlConn:      controlConn,
+		dataConnListener: nil,
+		Path:             "",
+		Type:             pi.ASCII,
+		Mode:             pi.STREAM,
+		Structure:        pi.FILE,
+		Done:             false,
+		MockDB:           map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS},
+		dataChan:         make(chan transferJob, 32),
+	}
 }
 
 // FTP Server Entry Point
-func run(ctx context.Context, ipV4 string, port string) error {
+func Run(
+	ctx context.Context,
+	serverIP string,
+	serverPort string,
+) error {
 	// register passed context to end on interrupt
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
@@ -37,7 +68,7 @@ func run(ctx context.Context, ipV4 string, port string) error {
 	var cleanupWg sync.WaitGroup         // for tracking that there are no active sessions left
 
 	// create the FTP server lisenting on ip:port
-	server, err := net.Listen("tcp4", ipV4+":"+port)
+	server, err := net.Listen("tcp4", serverIP+":"+serverPort)
 	if err != nil {
 		return fmt.Errorf("Unable to start control server: %v", err)
 	}
@@ -48,13 +79,6 @@ func run(ctx context.Context, ipV4 string, port string) error {
 	var mutex sync.Mutex                           // lock for modifying sessions map
 	go func() {
 		defer serverAcceptingWg.Done()
-		default_session := controlSession{
-			Path:      "",
-			Type:      protocolinterpreter.ASCII,
-			Mode:      protocolinterpreter.STREAM,
-			Structure: protocolinterpreter.FILE,
-			Done:      false,
-		}
 
 		// serve forever until parent context ends
 		for {
@@ -68,11 +92,12 @@ func run(ctx context.Context, ipV4 string, port string) error {
 				}
 			} else {
 				// spin off a control session thread
+				default_session := makeDefaultControlSession(conn)
 				mutex.Lock()
 				active_sessions[conn] = struct{}{} // add reference to active sessions
 				cleanupWg.Add(1)
 				mutex.Unlock()
-				go controlSessionHandler(conn, default_session, &cleanupWg, &mutex, active_sessions)
+				go controlSessionHandler(default_session, &cleanupWg, &mutex, active_sessions)
 			}
 		}
 	}()
@@ -98,8 +123,29 @@ func run(ctx context.Context, ipV4 string, port string) error {
 	return nil
 }
 
+/*
+Handle an error related to FTP interpret, returning a bool which
+represents if the error should terminate the session if true
+*/
+func handleInterpretError(err error, conn net.Conn) bool {
+	var reply pi.FTPReply
+	switch {
+	case errors.Is(err, pi.ErrInvalidCommand):
+		reply = pi.MakeFTPReply(500, "Syntax error, command unrecognized")
+	case errors.Is(err, pi.ErrInvalidArguments):
+		reply = constants.InvalidArgumentsReply
+	default:
+		fmt.Fprintf(os.Stderr, "Unable to interpret command: %v", err)
+		return true
+	}
+	if sendErr := common.SendReply(conn, reply); sendErr != nil {
+		fmt.Fprintf(os.Stderr, "Unable to send error reply: %v", err)
+		return true
+	}
+	return false
+}
+
 func controlSessionHandler(
-	openConn net.Conn,
 	session controlSession,
 	wg *sync.WaitGroup,
 	mutex *sync.Mutex,
@@ -107,18 +153,28 @@ func controlSessionHandler(
 ) {
 	defer wg.Done()
 	defer func() {
-		openConn.Close()
+		session.controlConn.Close()
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+		}
 		mutex.Lock()
-		delete(active_sessions, openConn)
+		delete(active_sessions, session.controlConn)
 		mutex.Unlock()
 	}()
 	// send server greeting here to kick off control session (clients are expecting it)
-	if err := sendReply(openConn, makeFTPReply(220, "Service ready")); err != nil {
+	if err := common.SendReply(session.controlConn, constants.ServiceReadyReply); err != nil {
 		fmt.Fprintf(os.Stderr, "Unable to send greeting: %v", err)
 		return
 	}
-
-	reader := bufio.NewReader(openConn)
+	// new session always starts with USER then PASS commands
+	reader := bufio.NewReader(session.controlConn)
+	authenticated := session.authenticateUser(session.controlConn, reader)
+	if !authenticated {
+		// sessions terminating dont handle errs, send and return
+		common.SendReply(session.controlConn, constants.NotLoggedInReply)
+		return
+	}
+	common.SendReply(session.controlConn, constants.UserLoggedInReply)
 
 	// read until EOF found or connection fails
 	for {
@@ -133,20 +189,10 @@ func controlSessionHandler(
 			}
 			return
 		}
-		cmds, err := protocolinterpreter.Interpret(msg)
+		cmds, err := pi.Interpret(msg)
 		if err != nil {
-			var reply FTPReply
-			switch {
-			case errors.Is(err, protocolinterpreter.ErrInvalidCommand):
-				reply = makeFTPReply(500, "Syntax error, command unrecognized")
-			case errors.Is(err, protocolinterpreter.ErrInvalidArguments):
-				reply = makeFTPReply(501, "Syntax error in parameters or arguments")
-			default:
-				fmt.Fprintf(os.Stderr, "Unable to interpret command: %v", err)
-				return
-			}
-			if err := sendReply(openConn, reply); err != nil {
-				fmt.Fprintf(os.Stderr, "Unable to send error reply: %v", err)
+			exit := handleInterpretError(err, session.controlConn)
+			if exit {
 				return
 			}
 			continue
@@ -156,10 +202,13 @@ func controlSessionHandler(
 		for _, c := range cmds {
 			reply, err := session.RouteHandler(&c)
 			if err != nil { // handle err during cmd handling
+				if reply != (pi.FTPReply{}) { // if there is a reply attached send it
+					common.SendReply(session.controlConn, reply)
+				}
 				fmt.Fprintf(os.Stderr, "Failed to handle command %v: %v", c.Token, err)
 				return
 			}
-			if err := sendReply(openConn, reply); err != nil {
+			if err := common.SendReply(session.controlConn, reply); err != nil {
 				fmt.Fprintf(os.Stderr, "Unable to send reply: %v", err)
 				return
 			}
@@ -170,121 +219,541 @@ func controlSessionHandler(
 	}
 }
 
-// format and send a reply over the control connection
-func sendReply(conn net.Conn, reply FTPReply) error {
-	b, err := nvtascii.FromString(reply.ToString())
+// Authenticate a client with a valid USER and PASS command, return true if
+// login successful, false otherwise.
+func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Reader) bool {
+	msg, err := reader.ReadString('\n')
 	if err != nil {
-		return err
+		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
+		return false
 	}
-	n, err := conn.Write(b)
+	// first cmd must be a USER cmd with user in mockDB
+	cmds, err := pi.Interpret(msg)
 	if err != nil {
-		return err
+		fmt.Fprintf(os.Stderr, "Error parsing client command: %v", err)
+		return false
 	}
-	if n != len(b) {
-		return io.ErrShortWrite
+	if len(cmds) > 1 || cmds[0].Token != pi.USER {
+		fmt.Fprintf(os.Stderr, "client should start with a single USER command: %v", err)
+		return false
 	}
-	return nil
+	userArgs, _ := cmds[0].Args.(pi.UserArgs)
+	user := userArgs.Username
+	pass, found := session.MockDB[user]
+	if !found { // user not recognized
+		return false
+	}
+	common.SendReply(conn, constants.UsernameOkReply)
+	msg, err = reader.ReadString('\n')
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
+		return false
+	}
+	// second cmd must be a PASS cmd with correct password from mockDB
+	cmds, err = pi.Interpret(msg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error parsing client command: %v", err)
+		return false
+	}
+	if len(cmds) > 1 || cmds[0].Token != pi.PASS {
+		fmt.Fprintf(os.Stderr, "client must follow a USER command with a single PASS command: %v", err)
+		return false
+	}
+	passArgs, _ := cmds[0].Args.(pi.PassArgs)
+	if pass != passArgs.Password {
+		return false
+	}
+	return true
 }
 
 // Command Handlers
 
 // Call handler for each specific FTP Command
-func (session *controlSession) RouteHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	var reply FTPReply
+func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, error) {
+	var reply pi.FTPReply
 	var err error = nil
 	switch cmd.Token {
-	case protocolinterpreter.USER:
-		reply, err = session.UserHandler(cmd)
-	case protocolinterpreter.PASS:
-		reply, err = session.PassHandler(cmd)
-	case protocolinterpreter.QUIT:
-		reply, err = session.QuitHandler(cmd)
-	case protocolinterpreter.PORT:
-		reply, err = session.PortHandler(cmd)
-	case protocolinterpreter.TYPE:
-		reply, err = session.TypeHandler(cmd)
-	case protocolinterpreter.MODE:
-		reply, err = session.ModeHandler(cmd)
-	case protocolinterpreter.STRU:
-		reply, err = session.StructureHandler(cmd)
-	case protocolinterpreter.RETR:
-		reply, err = session.RetrieveHandler(cmd)
-	case protocolinterpreter.STOR:
-		reply, err = session.StoreHandler(cmd)
-	case protocolinterpreter.NOOP:
-		reply, err = session.NOOPHandler(cmd)
+	case pi.USER:
+		// TODO: FTP supports changing users at any time, update
+		// This switch statement to change user AND THEN look for password
+		args, _ := cmd.Args.(pi.UserArgs)
+		reply, err = session.UserHandler(&args)
+	case pi.PASS:
+		reply = pi.MakeFTPReply(530, "Login failed. PASS command must follow a USER command")
+		err = nil
+	case pi.QUIT:
+		reply, err = session.QuitHandler()
+	case pi.PORT:
+		args, _ := cmd.Args.(pi.PortArgs)
+		reply, err = session.PortHandler(&args)
+	case pi.TYPE:
+		args, _ := cmd.Args.(pi.TypeArgs)
+		reply, err = session.TypeHandler(&args)
+	case pi.MODE:
+		args, _ := cmd.Args.(pi.ModeArgs)
+		reply, err = session.ModeHandler(&args)
+	case pi.STRU:
+		args, _ := cmd.Args.(pi.StructureArgs)
+		reply, err = session.StructureHandler(&args)
+	case pi.RETR:
+		args, _ := cmd.Args.(pi.RetrArgs)
+		reply, err = session.RetrieveHandler(&args)
+	case pi.STOR:
+		args, _ := cmd.Args.(pi.StorArgs)
+		reply, err = session.StoreHandler(&args)
+	case pi.NOOP:
+		reply, err = session.NOOPHandler()
+	case pi.PASV:
+		reply, err = session.PASVHandler()
 	default:
-		return makeFTPReply(502, "Command not implemented"), nil
+		reply = pi.MakeFTPReply(502, "Command not implemented")
 	}
 
 	// handlers which are still stubs must not send a 000 reply
-	if err == nil && reply.Code == [3]byte{} {
-		reply = makeFTPReply(502, "Command not implemented")
+	if err == nil && reply.Code == 0 {
+		reply = pi.MakeFTPReply(502, "Command not implemented")
 	}
 	return reply, err
 }
 
 // handle USER command
-func (session *controlSession) UserHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, error) {
+	_, found := session.MockDB[args.Username]
+	if !found {
+		return constants.NotLoggedInReply, nil
+	}
+	return constants.UsernameOkReply, nil
 }
 
 // handle PASS command
-func (session *controlSession) PassHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) PassHandler(user string, args *pi.PassArgs) (pi.FTPReply, error) {
+	pass := session.MockDB[user]
+	if pass != args.Password {
+		return constants.NotLoggedInReply, nil
+	}
+	return constants.UserLoggedInReply, nil
 }
 
 // handle QUIT command
-func (session *controlSession) QuitHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
+func (session *controlSession) QuitHandler() (pi.FTPReply, error) {
 	session.Done = true
-	return makeFTPReply(221, "Service closing control connection"), nil
+	return constants.QuitConnectionReply, nil
 }
 
 // handle PORT command
-func (session *controlSession) PortHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) PortHandler(args *pi.PortArgs) (pi.FTPReply, error) {
+	return pi.FTPReply{}, nil
 }
 
 // handle Type command
-func (session *controlSession) TypeHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) TypeHandler(args *pi.TypeArgs) (pi.FTPReply, error) {
+	if args.Code != pi.IMAGE && (args.Code != pi.ASCII || args.Format != pi.NONPRINT) {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	if session.Structure == pi.RECORD && args.Code != pi.ASCII {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	session.Type = args.Code
+	return constants.CommandOkReply, nil
 }
 
 // handle Mode command
-func (session *controlSession) ModeHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) ModeHandler(args *pi.ModeArgs) (pi.FTPReply, error) {
+	if args.Code != pi.STREAM {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	session.Mode = args.Code
+	return constants.CommandOkReply, nil
 }
 
 // handle Structure command
-func (session *controlSession) StructureHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPReply, error) {
+	if args.Code != pi.FILE && args.Code != pi.RECORD {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	if args.Code == pi.RECORD && (session.Type != pi.ASCII || session.Mode != pi.STREAM) {
+		return constants.ParameterNotImplementedReply, nil
+	}
+	session.Structure = args.Code
+	return constants.CommandOkReply, nil
 }
 
 // handle Retrieve command
-func (session *controlSession) RetrieveHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
+	if session.dataConnListener == nil {
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
+	}
+	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
+	}
+	dataConn, err := listenerWithDeadline.Accept()
+	if err != nil {
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
+	}
+	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
+	go dataSessionHandler(
+		dataConn,
+		session.dataChan,
+		done,
+		pi.RETR,
+		args.Path,
+		session.Type,
+		session.Mode,
+		session.Structure,
+		retrieveHelper,
+	)
+	// remove reference to dataListener, data session must close and new PASV
+	// command must be recv'd to create new data session
+	session.dataConnListener.Close()
+	session.dataConnListener = nil
+	// block until a job status returns
+	jobStatus := <-session.dataChan
+	// failure to start data connection
+	if jobStatus.reply.Code != constants.FileStatusOkReply.Code {
+		return jobStatus.reply, nil // we act on errors below, just deal with replies for now
+	}
+	common.SendReply(session.controlConn, jobStatus.reply) // send intermediate reply, transfer is in progress
+	// a second reply will either be a success or a failure for some r
+	jobStatus = <-session.dataChan
+	return jobStatus.reply, nil
 }
 
 // handle Store command
-func (session *controlSession) StoreHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return FTPReply{}, nil
+func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
+	if session.dataConnListener == nil {
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
+	}
+	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
+	}
+	dataConn, err := listenerWithDeadline.Accept()
+	if err != nil {
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+		return constants.DataConnectionFailToOpenReply,
+			constants.ErrDataConnectionNotEstablished
+	}
+	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
+	go dataSessionHandler(
+		dataConn,
+		session.dataChan,
+		done,
+		pi.STOR,
+		args.Path,
+		session.Type,
+		session.Mode,
+		session.Structure,
+		storeHelper,
+	)
+	// remove reference to dataListener, data session must close and new PASV
+	// command must be recv'd to create new data session
+	session.dataConnListener.Close()
+	session.dataConnListener = nil
+	// block until a job status returns
+	jobStatus := <-session.dataChan
+	// failure to start data connection
+	if jobStatus.reply.Code != constants.FileStatusOkReply.Code {
+		return jobStatus.reply, nil // we act on errors below, just deal with replies for now
+	}
+	common.SendReply(session.controlConn, jobStatus.reply) // send intermediate reply, transfer is in progress
+	// a second reply will either be a success or a failure for some r
+	jobStatus = <-session.dataChan
+	return jobStatus.reply, nil
 }
 
 // handle NOOP command
-func (session *controlSession) NOOPHandler(cmd *protocolinterpreter.FTPCommand) (FTPReply, error) {
-	return makeFTPReply(200, "Command okay"), nil
+func (session *controlSession) NOOPHandler() (pi.FTPReply, error) {
+	return constants.CommandOkReply, nil
 }
 
-type FTPReply struct {
-	Code [3]byte
-	Msg  string
+// handle PASV command
+func (session *controlSession) PASVHandler() (pi.FTPReply, error) {
+	// create new TCP connection on eph ports
+	// NOTE: 0 port lets OS choose a free one
+	if session.dataConnListener == nil {
+		serverIP := netip.MustParseAddrPort(session.controlConn.LocalAddr().String())
+		listener, err := net.Listen("tcp4", serverIP.Addr().String()+":0")
+		if err != nil {
+			return pi.FTPReply{}, fmt.Errorf("unable to create data connection listener: %v", err)
+		}
+		session.dataConnListener = listener
+	}
+
+	// create a reply and fwd to client before waiting for them to connect
+	addr := netip.MustParseAddrPort(session.dataConnListener.Addr().String())
+	reply := pi.MakeFTPPasvReply(pi.PortArgs{Ip: addr.Addr(), Port: addr.Port()})
+
+	return reply, nil
 }
 
-func (reply *FTPReply) ToString() string {
-	return fmt.Sprintf("%d%d%d %s%s", reply.Code[0], reply.Code[1], reply.Code[2], reply.Msg, nvtascii.CRLF)
+// File Operation Helper Functions
+
+func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
+	var reply pi.FTPReply
+	switch {
+	case errors.Is(err, constants.ErrFailedDataConnection):
+		reply = constants.DataConnectionFailToOpenReply
+	case errors.Is(err, constants.ErrDataConnectionClosed):
+		reply = constants.DataConnectionAbortedReply
+	case errors.Is(err, constants.ErrDataServerIssue),
+		errors.Is(err, errors.ErrUnsupported):
+		reply = constants.DataConnectionServerErrorReply
+	case errors.Is(err, constants.ErrFileNotFound):
+		reply = constants.FileUnavailableReply
+	default:
+		return pi.FTPReply{}, fmt.Errorf("dataSessionHandler returned an unregistered error, please add it: %v", err)
+	}
+	return reply, nil
 }
 
-// helper for creating FTP replies
-func makeFTPReply(code int, msg string) FTPReply {
-	return FTPReply{[3]byte{byte(code / 100), byte(code / 10 % 10), byte(code % 10)}, msg}
+// Create a new thread for handling a data transaction (store/retr)
+func dataSessionHandler(
+	dataConn net.Conn,
+	dataChan chan transferJob,
+	doneChan chan bool,
+	fileOp pi.FTPTokenType,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+) {
+	defer dataConn.Close()
+
+	// check path is valid before continuing, only for RETR command
+	// since STOR creates files if they do not already exist
+	if fileOp != pi.STOR {
+		_, err := os.Stat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
+			return
+		}
+	}
+	// setup looks good, send intermediate reply before doing the actual transfer
+	dataChan <- transferJob{fileOp, path, constants.FileStatusOkReply}
+	// run the file transfer helper function passed
+	err := dataHandlerFn(dataConn, path, fileType, fileMode, fileStructure)
+	if err != nil { // error occurred handling file
+		reply, err := mapFileOpsErrorToFTPReply(err)
+		if err != nil { // this error has no registered supply
+			reply = pi.MakeFTPReply(999, fmt.Sprintf("Unrecognized error: %v", err))
+		}
+		dataChan <- transferJob{fileOp, path, reply}
+		return
+	}
+	dataChan <- transferJob{fileOp, path, constants.FileTransferSuccessfulReply} // success
+	doneChan <- true
+}
+
+func retrieveHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// reject unsupported types before touching the disk:
+	// ASCII, IMAGE and LOCAL, EBCDIC are handled, anything else is not
+	switch fileType {
+	case pi.ASCII, pi.IMAGE:
+	default:
+		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
+	}
+
+	file, err := os.Open(path)
+	// a missing file or a permission problem maps to ErrFileNotFound,
+	// any other open failure maps to ErrDataServerIssue
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return constants.ErrFileNotFound
+		}
+		return constants.ErrDataServerIssue
+	}
+	// close on every exit path (read-only, so the close error can't lose data)
+	defer file.Close()
+
+	info, err := file.Stat()
+	// without file info the helper can't continue
+	if err != nil {
+		return constants.ErrDataServerIssue
+	}
+	// a directory is not a retrievable file
+	if info.IsDir() {
+		return constants.ErrFileNotFound
+	}
+
+	buf := make([]byte, 32*1024) // holds each chunk read from the file
+	out := make([]byte, 0, 2*len(buf)+2)
+	pendingCR := false // a CR is held until the next byte resolves it (ASCII only)
+
+	for {
+		// Read can return data AND an error together, so handle the bytes first
+		n, readErr := file.Read(buf)
+		chunk := buf[:n]
+
+		if fileType == pi.ASCII {
+			out = out[:0] // reuse the output buffer, starting empty
+			for _, b := range chunk {
+				// Resolve a CR as either CRLF or CR NUL in NVT-ASCII.
+				if pendingCR {
+					pendingCR = false
+					if b == '\n' {
+						out = append(out, '\r', '\n')
+						continue
+					}
+					out = append(out, '\r', 0)
+				}
+				switch b {
+				case '\r':
+					pendingCR = true
+				case '\n':
+					out = append(out, '\r', '\n')
+				default:
+					out = append(out, b)
+				}
+			}
+			if readErr == io.EOF && pendingCR {
+				out = append(out, '\r', 0)
+				pendingCR = false
+			}
+			chunk = out // send the converted bytes instead of the raw ones
+		}
+
+		if len(chunk) > 0 {
+			// renew the write deadline before every write, so only a peer that
+			// stops reading times out, not a long transfer
+			if derr := conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); derr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, derr)
+			}
+			// a write failure or timeout is a network problem
+			if _, writeErr := conn.Write(chunk); writeErr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, writeErr)
+			}
+		}
+
+		// io.EOF means the whole file was sent
+		if readErr == io.EOF {
+			break
+		}
+		// any other read error is a disk problem, not a network problem
+		if readErr != nil {
+			return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, readErr)
+		}
+	}
+
+	return nil
+}
+
+func storeHelper(
+	conn net.Conn,
+	path string,
+	fileType pi.TypeCode,
+	fileMode pi.ModeCode,
+	fileStructure pi.StructureCode,
+) error {
+	// check the type BEFORE opening: O_TRUNC empties an existing file the
+	// moment the open succeeds, so an unsupported type must not reach it.
+	// ASCII, IMAGE and LOCAL, EBCDIC are handled; anything is rejected.
+	if fileType != pi.ASCII && fileType != pi.IMAGE {
+		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
+	}
+
+	// create the file if missing, open write-only, and truncate any old
+	// contents so a shorter upload leaves no leftover bytes
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+	// a missing directory or a permission problem maps to ErrFileNotFound,
+	// any other open failure maps to ErrDataServerIssue
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
+			return constants.ErrFileNotFound
+		}
+		return constants.ErrDataServerIssue
+	}
+	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
+	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
+	pendingCR := false                 // true when the last byte seen was a CR that
+	// may be half of a CRLF pair (ASCII only)
+	var transferErr error
+
+	for {
+		// renew the read deadline before every read, so only an uploader
+		// that stops sending times out, not a long upload
+		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil && !errors.Is(derr, io.ErrClosedPipe) {
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
+			break
+		}
+		// Read can return data AND an error in the same call, so the bytes
+		// are handled first and the error is checked after
+		n, readErr := conn.Read(buf)
+		chunk := buf[:n] // only the bytes actually read
+
+		if fileType == pi.ASCII {
+			out = out[:0] // reuse the output buffer, starting empty
+			for _, b := range chunk {
+				// Resolve a CR that may pair with this byte as CRLF or CR NUL.
+				if pendingCR {
+					pendingCR = false
+					switch b {
+					case '\n':
+						out = append(out, '\n')
+						continue
+					case 0:
+						out = append(out, '\r')
+						continue
+					default:
+						out = append(out, '\r')
+					}
+				}
+				// hold a CR back until the next byte shows what it belongs to
+				// (the next byte may be in the next chunk)
+				if b == '\r' {
+					pendingCR = true
+					continue
+				}
+				out = append(out, b)
+			}
+			chunk = out // write the converted bytes instead of the raw ones
+		}
+		// write whatever this pass produced; a write failure is a disk
+		// problem, not a network problem
+		if len(chunk) > 0 {
+			if _, writeErr := file.Write(chunk); writeErr != nil {
+				transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+				break
+			}
+		}
+
+		// io.EOF means the sender closed the connection: in stream mode
+		// that is how the end of the file is signalled, so the upload is done
+		if readErr == io.EOF {
+			break
+		}
+		// any other read error (reset, timeout) is a network failure
+		if readErr != nil {
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
+			break
+		}
+
+	}
+	// the stream ended while a CR was still being held back, so it was never
+	// followed by an LF; write it out instead of dropping it
+	if transferErr == nil && pendingCR {
+		if _, writeErr := file.Write([]byte{'\r'}); writeErr != nil {
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
+		}
+	}
+
+	if closeErr := file.Close(); closeErr != nil {
+		closeErr = fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr)
+		if transferErr != nil {
+			return errors.Join(transferErr, closeErr)
+		}
+		return closeErr
+	}
+	return transferErr
 }
