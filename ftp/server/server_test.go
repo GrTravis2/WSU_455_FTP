@@ -706,6 +706,7 @@ func TestRetrieveHelper(t *testing.T) {
 	}{
 		{"dog1.jpg", pi.IMAGE, pi.FILE, "simple jpg"},
 		{"GoDZILLA.png", pi.IMAGE, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.FILE, "high quality gif"},
 		{"german1.txt", pi.ASCII, pi.FILE, "simple txt"},
 		{"technical1.txt", pi.ASCII, pi.FILE, "longer txt"},
 	}
@@ -714,11 +715,10 @@ func TestRetrieveHelper(t *testing.T) {
 		// Open file and compute size and hash to check
 		// against helper later
 		expected := sha256.New()
-		const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
 		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
-			t.Fatalf("Failed to open file: %v", err)
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
 		}
 		expectedSize, err := io.Copy(expected, srcFile)
 		srcFile.Close()
@@ -736,7 +736,7 @@ func TestRetrieveHelper(t *testing.T) {
 			received,
 		)
 		if err != nil {
-			t.Fatalf("Retrieve helper failed %v", err)
+			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
 		}
 
 		// compare byte length and content (using hash)
@@ -745,7 +745,8 @@ func TestRetrieveHelper(t *testing.T) {
 				tc.caseName, expectedSize, receivedSize)
 		}
 		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
-			t.Fatalf("%s case: received file contents do not match expected!", tc.caseName)
+			t.Fatalf("%s case: received file contents do not match expected!",
+				tc.caseName)
 		}
 	}
 }
@@ -759,6 +760,7 @@ func TestStoreHelper(t *testing.T) {
 	}{
 		{"dog1.jpg", pi.IMAGE, pi.FILE, "simple jpg"},
 		{"GoDZILLA.png", pi.IMAGE, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.FILE, "high quality gif"},
 		{"german1.txt", pi.ASCII, pi.FILE, "simple txt"},
 		{"technical1.txt", pi.ASCII, pi.FILE, "longer txt"},
 	}
@@ -770,7 +772,7 @@ func TestStoreHelper(t *testing.T) {
 		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
-			t.Fatalf("Failed to open file: %v", err)
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
 		}
 		expectedSize, err := io.Copy(expected, srcFile)
 		if err != nil {
@@ -780,14 +782,14 @@ func TestStoreHelper(t *testing.T) {
 		srcFile.Seek(0, io.SeekStart) // reset file
 		_, err = io.Copy(&reader, srcFile)
 		if err != nil {
-			t.Fatalf("unable to read from src file: %v", err)
+			t.Fatalf("%s case: unable to read from src file: %v", tc.caseName, err)
 		}
 		srcFile.Close()
 
 		// do the same using the helper to test
 		tempFile, err := os.CreateTemp(t.TempDir(), "*-stor")
 		if err != nil {
-			t.Fatalf("failed to create temp file for STOR")
+			t.Fatalf("%s case: failed to create temp file for STOR", tc.caseName)
 		}
 		tempFile.Close()
 		receivedSize, err := RunStoreHelper(
@@ -798,17 +800,17 @@ func TestStoreHelper(t *testing.T) {
 			&reader,
 		)
 		if err != nil {
-			t.Fatalf("Retrieve helper failed %v", err)
+			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
 		}
 		received := sha256.New()
 		file, err := os.Open(tempFile.Name())
 		if err != nil {
-			t.Fatalf("failed to open received file")
+			t.Fatalf("%s case: failed to open received file", tc.caseName)
 		}
 		defer file.Close()
 		_, err = io.Copy(received, file)
 		if err != nil {
-			t.Fatalf("failed to digest received file")
+			t.Fatalf("%s case: failed to digest received file", tc.caseName)
 		}
 
 		// compare byte length and content (using hash)
