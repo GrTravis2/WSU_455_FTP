@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"time"
+	"unicode"
 
 	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
@@ -17,10 +18,13 @@ import (
 )
 
 type clientSession struct {
-	username string
-	password string
-	openConn net.Conn
-	reader   bufio.Reader
+	username      string
+	password      string
+	openConn      net.Conn
+	reader        bufio.Reader
+	fileType      pi.TypeCode
+	fileMode      pi.ModeCode
+	fileStructure pi.StructureCode
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
@@ -40,7 +44,10 @@ func NewSessionContext(ctx context.Context, user string, pass string, ipV4 strin
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	client := clientSession{username: user, password: pass, openConn: conn, reader: *bufio.NewReader(conn)}
+	client := clientSession{
+		username: user, password: pass, openConn: conn, reader: *bufio.NewReader(conn),
+		fileType: pi.ASCII, fileMode: pi.STREAM, fileStructure: pi.FILE,
+	}
 	// check server is available, it always sends a reply when initiating a connection!
 	reply, err := common.WaitForReply(client.openConn, &client.reader)
 	if err != nil {
@@ -130,6 +137,7 @@ func (client *clientSession) SetType(typeCode pi.TypeCode, formatCode pi.FormatC
 	if reply.Code != constants.CommandOkReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
+	client.fileType = typeCode
 	return nil
 }
 
@@ -144,6 +152,7 @@ func (client *clientSession) SetMode(code pi.ModeCode) error {
 	if reply.Code != constants.CommandOkReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
+	client.fileMode = pi.ModeCode(unicode.ToUpper(rune(code)))
 	return nil
 }
 
@@ -158,6 +167,7 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 	if reply.Code != constants.CommandOkReply.Code {
 		return fmt.Errorf("unexpected server reply: %s", reply.String())
 	}
+	client.fileStructure = pi.StructureCode(unicode.ToUpper(rune(code)))
 	return nil
 }
 
