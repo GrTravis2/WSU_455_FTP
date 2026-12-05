@@ -293,7 +293,7 @@ func TestFileAccessTransferSettings(t *testing.T) {
 		fileType  pi.TypeCode
 		mode      pi.ModeCode
 		structure pi.StructureCode
-	}{{pi.LOCAL, pi.STREAM, pi.FILE}, {pi.ASCII, pi.BLOCK, pi.FILE}, {pi.ASCII, pi.STREAM, pi.RECORD}} {
+	}{{pi.LOCAL, pi.STREAM, pi.FILE}, {pi.ASCII, pi.BLOCK, pi.FILE}, {pi.IMAGE, pi.STREAM, pi.RECORD}} {
 		session.Type, session.Mode, session.Structure = tc.fileType, tc.mode, tc.structure
 		for _, path := range []string{"existing", "new"} {
 			if reply, _ := fileTransfer(t, session, pi.MakeStorCmd(path), "overwrite"); reply.Code != 504 {
