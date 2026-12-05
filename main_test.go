@@ -378,6 +378,7 @@ func TestClientCancellation(t *testing.T) {
 }
 
 func TestServerShutdown(t *testing.T) {
+	t.Chdir(t.TempDir())
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

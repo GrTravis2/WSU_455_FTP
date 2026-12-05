@@ -13,7 +13,9 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
@@ -29,8 +31,17 @@ type controlSession struct {
 	Mode             pi.ModeCode
 	Structure        pi.StructureCode
 	Done             bool
-	MockDB           map[string]string
+	MockDB           map[string]userAccount
 	dataChan         chan transferJob
+	account          *userAccount
+	root             *os.Root
+}
+
+type userAccount struct {
+	Password    string
+	RootDir     string
+	CanUpload   bool
+	CanDownload bool
 }
 
 type transferJob struct {
@@ -50,8 +61,10 @@ func makeDefaultControlSession(
 		Mode:             pi.STREAM,
 		Structure:        pi.FILE,
 		Done:             false,
-		MockDB:           map[string]string{constants.DEFAULT_USER: constants.DEFAULT_PASS},
-		dataChan:         make(chan transferJob, 32),
+		MockDB: map[string]userAccount{constants.DEFAULT_USER: {
+			Password: constants.DEFAULT_PASS, RootDir: constants.DEFAULT_ROOT_DIR, CanUpload: true, CanDownload: true,
+		}},
+		dataChan: make(chan transferJob, 32),
 	}
 }
 
@@ -61,6 +74,9 @@ func Run(
 	serverIP string,
 	serverPort string,
 ) error {
+	if err := os.MkdirAll(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
+		return fmt.Errorf("Unable to initialize FTP directory: %w", err)
+	}
 	// register passed context to end on interrupt
 	ctx, cancel := signal.NotifyContext(ctx, os.Interrupt)
 	defer cancel()
@@ -97,7 +113,7 @@ func Run(
 				active_sessions[conn] = struct{}{} // add reference to active sessions
 				cleanupWg.Add(1)
 				mutex.Unlock()
-				go controlSessionHandler(default_session, &cleanupWg, &mutex, active_sessions)
+				go controlSessionHandler(&default_session, &cleanupWg, &mutex, active_sessions)
 			}
 		}
 	}()
@@ -146,12 +162,13 @@ func handleInterpretError(err error, conn net.Conn) bool {
 }
 
 func controlSessionHandler(
-	session controlSession,
+	session *controlSession,
 	wg *sync.WaitGroup,
 	mutex *sync.Mutex,
 	active_sessions map[net.Conn]struct{},
 ) {
 	defer wg.Done()
+	defer session.closeFileAccess()
 	defer func() {
 		session.controlConn.Close()
 		if session.dataConnListener != nil {
@@ -174,7 +191,9 @@ func controlSessionHandler(
 		common.SendReply(session.controlConn, constants.NotLoggedInReply)
 		return
 	}
-	common.SendReply(session.controlConn, constants.UserLoggedInReply)
+	if err := common.SendReply(session.controlConn, constants.UserLoggedInReply); err != nil {
+		return
+	}
 
 	// read until EOF found or connection fails
 	for {
@@ -239,11 +258,13 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 	}
 	userArgs, _ := cmds[0].Args.(pi.UserArgs)
 	user := userArgs.Username
-	pass, found := session.MockDB[user]
+	_, found := session.MockDB[user]
 	if !found { // user not recognized
 		return false
 	}
-	common.SendReply(conn, constants.UsernameOkReply)
+	if err := common.SendReply(conn, constants.UsernameOkReply); err != nil {
+		return false
+	}
 	msg, err = reader.ReadString('\n')
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
@@ -260,10 +281,8 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 		return false
 	}
 	passArgs, _ := cmds[0].Args.(pi.PassArgs)
-	if pass != passArgs.Password {
-		return false
-	}
-	return true
+	reply, err := session.PassHandler(user, &passArgs)
+	return err == nil && reply.Code == constants.UserLoggedInReply.Code
 }
 
 // Command Handlers
@@ -274,11 +293,11 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 	var err error = nil
 	switch cmd.Token {
 	case pi.USER:
-		// TODO: FTP supports changing users at any time, update
-		// This switch statement to change user AND THEN look for password
+		// User changes revoke file access until reauthentication is implemented.
 		args, _ := cmd.Args.(pi.UserArgs)
 		reply, err = session.UserHandler(&args)
 	case pi.PASS:
+		session.closeFileAccess()
 		reply = pi.MakeFTPReply(530, "Login failed. PASS command must follow a USER command")
 		err = nil
 	case pi.QUIT:
@@ -318,6 +337,7 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 
 // handle USER command
 func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, error) {
+	session.closeFileAccess()
 	_, found := session.MockDB[args.Username]
 	if !found {
 		return constants.NotLoggedInReply, nil
@@ -327,11 +347,47 @@ func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, erro
 
 // handle PASS command
 func (session *controlSession) PassHandler(user string, args *pi.PassArgs) (pi.FTPReply, error) {
-	pass := session.MockDB[user]
-	if pass != args.Password {
+	session.closeFileAccess()
+	account, found := session.MockDB[user]
+	if !found || account.Password != args.Password {
 		return constants.NotLoggedInReply, nil
 	}
+	root, err := os.OpenRoot(account.RootDir)
+	if err != nil {
+		return constants.NotLoggedInReply, nil
+	}
+	session.account = &account
+	session.root = root
 	return constants.UserLoggedInReply, nil
+}
+
+func (session *controlSession) closeFileAccess() {
+	if session.root != nil {
+		session.root.Close()
+		session.root = nil
+	}
+	session.account = nil
+}
+
+func (session *controlSession) fileAccessReply(upload bool) pi.FTPReply {
+	if session.account == nil || session.root == nil || session.Done {
+		return constants.NotLoggedInReply
+	}
+	if upload && !session.account.CanUpload || !upload && !session.account.CanDownload {
+		return constants.FileUnavailableReply
+	}
+	return pi.FTPReply{}
+}
+
+// openFile checks permissions before STOR can truncate. The caller closes the file.
+func (session *controlSession) openFile(path string, upload bool) (*os.File, error) {
+	if reply := session.fileAccessReply(upload); reply.Code != 0 {
+		return nil, fs.ErrPermission
+	}
+	if upload {
+		return session.root.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	}
+	return session.root.Open(path)
 }
 
 // handle QUIT command
@@ -380,6 +436,13 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
+	if reply := session.fileAccessReply(false); reply.Code != 0 {
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
+		return reply, nil
+	}
 	if session.dataConnListener == nil {
 		return constants.DataConnectionFailToOpenReply,
 			constants.ErrDataConnectionNotEstablished
@@ -394,7 +457,7 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	go dataSessionHandler(
+	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
 		done,
@@ -423,6 +486,13 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
+	if reply := session.fileAccessReply(true); reply.Code != 0 {
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
+		return reply, nil
+	}
 	if session.dataConnListener == nil {
 		return constants.DataConnectionFailToOpenReply,
 			constants.ErrDataConnectionNotEstablished
@@ -439,7 +509,7 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 			constants.ErrDataConnectionNotEstablished
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
-	go dataSessionHandler(
+	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
 		done,
@@ -495,6 +565,7 @@ func (session *controlSession) PASVHandler() (pi.FTPReply, error) {
 
 func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 	var reply pi.FTPReply
+	var pathErr *fs.PathError
 	switch {
 	case errors.Is(err, constants.ErrFailedDataConnection):
 		reply = constants.DataConnectionFailToOpenReply
@@ -503,8 +574,20 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 	case errors.Is(err, constants.ErrDataServerIssue),
 		errors.Is(err, errors.ErrUnsupported):
 		reply = constants.DataConnectionServerErrorReply
-	case errors.Is(err, constants.ErrFileNotFound):
+	case errors.Is(err, constants.ErrFileNotFound), errors.Is(err, fs.ErrNotExist),
+		errors.Is(err, fs.ErrPermission), errors.Is(err, fs.ErrInvalid),
+		errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR),
+		errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.ELOOP):
 		reply = constants.FileUnavailableReply
+	case errors.As(err, &pathErr):
+		reply = constants.DataConnectionServerErrorReply
+		// Go 1.25.5's Root containment and empty-path errors have no exported sentinel.
+		// Windows codes: invalid name, filename too long, and invalid directory.
+		if pathErr.Err.Error() == "path escapes from parent" || pathErr.Err.Error() == "empty path" ||
+			(runtime.GOOS == "windows" && (errors.Is(err, syscall.Errno(123)) ||
+				errors.Is(err, syscall.Errno(206)) || errors.Is(err, syscall.Errno(267)))) {
+			reply = constants.FileUnavailableReply
+		}
 	default:
 		return pi.FTPReply{}, fmt.Errorf("dataSessionHandler returned an unregistered error, please add it: %v", err)
 	}
@@ -512,7 +595,7 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 }
 
 // Create a new thread for handling a data transaction (store/retr)
-func dataSessionHandler(
+func (session *controlSession) dataSessionHandler(
 	dataConn net.Conn,
 	dataChan chan transferJob,
 	doneChan chan bool,
@@ -521,23 +604,30 @@ func dataSessionHandler(
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
-	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+	dataHandlerFn func(net.Conn, *os.File, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) {
 	defer dataConn.Close()
 
-	// check path is valid before continuing, only for RETR command
-	// since STOR creates files if they do not already exist
-	if fileOp != pi.STOR {
-		_, err := os.Stat(path)
-		if errors.Is(err, fs.ErrNotExist) {
-			dataChan <- transferJob{fileOp, path, constants.FileUnavailableReply}
-			return
+	if (fileType != pi.ASCII && fileType != pi.IMAGE) || fileMode != pi.STREAM || fileStructure != pi.FILE {
+		dataChan <- transferJob{fileOp, path, constants.ParameterNotImplementedReply}
+		return
+	}
+	file, err := session.openFile(path, fileOp == pi.STOR)
+	if err != nil {
+		reply, mapErr := mapFileOpsErrorToFTPReply(err)
+		if mapErr != nil {
+			reply = constants.DataConnectionServerErrorReply
 		}
+		dataChan <- transferJob{fileOp, path, reply}
+		return
 	}
 	// setup looks good, send intermediate reply before doing the actual transfer
 	dataChan <- transferJob{fileOp, path, constants.FileStatusOkReply}
 	// run the file transfer helper function passed
-	err := dataHandlerFn(dataConn, path, fileType, fileMode, fileStructure)
+	err = dataHandlerFn(dataConn, file, fileType, fileMode, fileStructure)
+	if closeErr := file.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
+	}
 	if err != nil { // error occurred handling file
 		reply, err := mapFileOpsErrorToFTPReply(err)
 		if err != nil { // this error has no registered supply
@@ -552,31 +642,11 @@ func dataSessionHandler(
 
 func retrieveHelper(
 	conn net.Conn,
-	path string,
+	file *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	// reject unsupported types before touching the disk:
-	// ASCII, IMAGE and LOCAL, EBCDIC are handled, anything else is not
-	switch fileType {
-	case pi.ASCII, pi.IMAGE:
-	default:
-		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
-	}
-
-	file, err := os.Open(path)
-	// a missing file or a permission problem maps to ErrFileNotFound,
-	// any other open failure maps to ErrDataServerIssue
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return constants.ErrFileNotFound
-		}
-		return constants.ErrDataServerIssue
-	}
-	// close on every exit path (read-only, so the close error can't lose data)
-	defer file.Close()
-
 	info, err := file.Stat()
 	// without file info the helper can't continue
 	if err != nil {
@@ -651,29 +721,11 @@ func retrieveHelper(
 
 func storeHelper(
 	conn net.Conn,
-	path string,
+	file *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	// check the type BEFORE opening: O_TRUNC empties an existing file the
-	// moment the open succeeds, so an unsupported type must not reach it.
-	// ASCII, IMAGE and LOCAL, EBCDIC are handled; anything is rejected.
-	if fileType != pi.ASCII && fileType != pi.IMAGE {
-		return fmt.Errorf("type %c: %w", fileType, errors.ErrUnsupported)
-	}
-
-	// create the file if missing, open write-only, and truncate any old
-	// contents so a shorter upload leaves no leftover bytes
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
-	// a missing directory or a permission problem maps to ErrFileNotFound,
-	// any other open failure maps to ErrDataServerIssue
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, fs.ErrPermission) {
-			return constants.ErrFileNotFound
-		}
-		return constants.ErrDataServerIssue
-	}
 	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
 	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
 	pendingCR := false                 // true when the last byte seen was a CR that
@@ -748,12 +800,5 @@ func storeHelper(
 		}
 	}
 
-	if closeErr := file.Close(); closeErr != nil {
-		closeErr = fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr)
-		if transferErr != nil {
-			return errors.Join(transferErr, closeErr)
-		}
-		return closeErr
-	}
 	return transferErr
 }

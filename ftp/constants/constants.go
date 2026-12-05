@@ -12,6 +12,7 @@ const DEFAULT_CONTROL_PORT string = "21"
 const DEFAULT_DATA_PORT string = "20"
 const DEFAULT_USER string = "user"
 const DEFAULT_PASS string = "password"
+const DEFAULT_ROOT_DIR string = "ftp-data"
 
 const PASV_REPLY_CODE uint32 = 227
 
