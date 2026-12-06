@@ -209,19 +209,7 @@ func TestNewSessionContextErrors(t *testing.T) {
 }
 
 func startServer(t *testing.T, serverIP string, serverPort string) {
-	ABS_ARTIFACT_DIR, err := filepath.Abs(constants.ARTIFACT_DIR)
-	if err != nil {
-		t.Fatalf("artifact directory not found: %v", err)
-	}
 	t.Chdir(t.TempDir())
-	err = os.Mkdir(constants.DEFAULT_ROOT_DIR, 0o700)
-	if err != nil {
-		t.Fatalf("Unable to initialize FTP directory: %v", err)
-	}
-	err = os.CopyFS(constants.DEFAULT_ROOT_DIR, os.DirFS(ABS_ARTIFACT_DIR))
-	if err != nil {
-		t.Fatalf("Unable to copy test artifact files to server dir: %v", err)
-	}
 	ctx := t.Context()
 	runOutput := make(chan error, 1)
 	go func() {
@@ -319,7 +307,7 @@ func TestClientLogin(t *testing.T) {
 func TestClientStore(t *testing.T) {
 	ABS_ARTIFACT_DIR, err := filepath.Abs(constants.ARTIFACT_DIR)
 	if err != nil {
-		t.Fatalf("unable to locate test artifact dir: %v", err)
+		t.Fatalf("artifact directory not found: %v", err)
 	}
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
 	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, DUMMPY_PORT)
@@ -391,9 +379,13 @@ func TestClientStore(t *testing.T) {
 func TestClientRetrieve(t *testing.T) {
 	ABS_ARTIFACT_DIR, err := filepath.Abs(constants.ARTIFACT_DIR)
 	if err != nil {
-		t.Fatalf("unable to locate test artifact dir: %v", err)
+		t.Fatalf("artifact directory not found: %v", err)
 	}
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
+	err = os.CopyFS(constants.DEFAULT_ROOT_DIR, os.DirFS(ABS_ARTIFACT_DIR))
+	if err != nil {
+		t.Fatalf("Unable to copy test artifact files to server dir: %v", err)
+	}
 	client, err := NewSession(
 		constants.DEFAULT_USER,
 		constants.DEFAULT_PASS,
