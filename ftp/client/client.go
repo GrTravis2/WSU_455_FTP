@@ -245,12 +245,25 @@ func fileOperationHelper(
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
 	defer dataConn.Close()
-	_, err := os.Stat(path)
+	info, err := os.Stat(path)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
 			return constants.ErrFileNotFound
 		}
 		// must be a retrieve command
+	}
+	// we don't support STOR/RETR on a directory, return early
+	if !errors.Is(err, os.ErrNotExist) && info.IsDir() {
+		return constants.ErrPathIsADirectory
+	}
+	// send command and catch responses
+	reply, err := client.sendCmd(cmd)
+	if err != nil {
+		return err
+	}
+	// check if data transfer started
+	if reply.Code != constants.FileStatusOkReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
 	var file *os.File = nil
 	if cmd.Token == pi.STOR {
@@ -262,15 +275,6 @@ func fileOperationHelper(
 		return fmt.Errorf("%w: %w", constants.ErrFileNotFound, err)
 	}
 	defer file.Close()
-	// send command and catch responses
-	reply, err := client.sendCmd(cmd)
-	if err != nil {
-		return err
-	}
-	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
-	}
 	dataErr := dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	dataConn.Close() // close connection to trigger server reply
 	reply, err = common.WaitForReply(client.openConn, &client.reader)

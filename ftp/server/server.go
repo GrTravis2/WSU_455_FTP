@@ -622,6 +622,8 @@ func mapFileOpsErrorToFTPReply(err error) (pi.FTPReply, error) {
 		errors.Is(err, syscall.EINVAL), errors.Is(err, syscall.ENOTDIR),
 		errors.Is(err, syscall.EISDIR), errors.Is(err, syscall.ENAMETOOLONG), errors.Is(err, syscall.ELOOP):
 		reply = constants.FileUnavailableReply
+	case errors.Is(err, constants.ErrPathIsADirectory):
+		reply = constants.NotAFileReply
 	case errors.As(err, &pathErr):
 		reply = constants.DataConnectionServerErrorReply
 		// Go 1.25.5's Root containment and empty-path errors have no exported sentinel.

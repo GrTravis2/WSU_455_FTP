@@ -221,7 +221,7 @@ func runClient(ctx context.Context, host, port, user string, input io.Reader, ou
 			continue
 		}
 		if err != nil {
-			return err
+			fmt.Fprintf(os.Stderr, "Error: %v", err)
 		}
 		fmt.Fprintln(output, "Command accepted.")
 	}
