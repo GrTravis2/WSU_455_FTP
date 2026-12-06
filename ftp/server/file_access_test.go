@@ -115,6 +115,21 @@ func TestFileAccess(t *testing.T) {
 			}
 		})
 	}
+	for _, cmd := range []pi.FTPCommand{pi.MakeRetrCmd("file"), pi.MakeStorCmd("file")} {
+		listener, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		listener.Close()
+		session.dataConnListener = listener
+		reply, err := session.RouteHandler(&cmd)
+		if err != nil || reply != constants.DataConnectionFailToOpenReply || session.dataConnListener != nil {
+			t.Fatalf("closed PASV listener: %v, %v", reply, err)
+		}
+		if reply, _ := fileTransfer(t, session, cmd, "recovered"); reply != constants.FileTransferSuccessfulReply {
+			t.Fatal(reply)
+		}
+	}
 }
 
 func TestFileAccessPermissions(t *testing.T) {
@@ -317,6 +332,12 @@ func TestFileAccessSessions(t *testing.T) {
 		failAt               int
 	}{
 		{"quit", login + "QUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.QuitConnectionReply}, 0},
+		{"NOOP before USER", "NOOP\r\n" + login + "QUIT\r\n", "", []pi.FTPReply{constants.CommandOkReply, constants.UsernameOkReply, constants.UserLoggedInReply, constants.QuitConnectionReply}, 0},
+		{"NOOP before PASS", "USER user\r\nNOOP\r\nPASS password\r\nQUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.CommandOkReply, constants.UserLoggedInReply, constants.QuitConnectionReply}, 0},
+		{"QUIT before USER", "QUIT\r\n", "", []pi.FTPReply{constants.QuitConnectionReply}, 0},
+		{"QUIT before PASS", "USER user\r\nQUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.QuitConnectionReply}, 0},
+		{"reauthenticate", login + login + "QUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.UsernameOkReply, constants.UserLoggedInReply, constants.QuitConnectionReply}, 0},
+		{"failed reauthentication", login + "USER user\r\nPASS wrong\r\nRETR file\r\nSTOR file\r\nQUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.UsernameOkReply, constants.NotLoggedInReply, constants.NotLoggedInReply, constants.NotLoggedInReply, constants.QuitConnectionReply}, 0},
 		{"disconnect", login, "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply}, 0},
 		{"permissions denied", login + "RETR file\r\nSTOR file\r\nNOOP\r\nQUIT\r\n", "", []pi.FTPReply{constants.UsernameOkReply, constants.UserLoggedInReply, constants.FileUnavailableReply, constants.FileUnavailableReply, constants.CommandOkReply, constants.QuitConnectionReply}, 0},
 		{"unknown user", "USER unknown\r\n", "", []pi.FTPReply{constants.NotLoggedInReply}, 0},
@@ -368,6 +389,44 @@ func TestFileAccessSessions(t *testing.T) {
 			file.Close()
 		}
 		t.Fatalf("previous root was not closed: %v", err)
+	}
+}
+
+func TestReauthentication(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "file"), []byte("other user"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	session := newFileAccessSession(t, t.TempDir(), true, true)
+	session.MockDB["other"] = userAccount{"secret", dir, false, true}
+	root := session.root
+	cmd := pi.MakeUserCmd("other")
+	if reply, err := session.RouteHandler(&cmd); err != nil || reply != constants.UsernameOkReply || session.root != nil || session.account != nil {
+		t.Fatalf("USER did not revoke access: %v, %v", reply, err)
+	}
+	if file, err := root.Open("."); !errors.Is(err, fs.ErrClosed) {
+		if file != nil {
+			file.Close()
+		}
+		t.Fatalf("previous root was not closed: %v", err)
+	}
+	cmd = pi.MakePassCmd("secret")
+	if reply, err := session.RouteHandler(&cmd); err != nil || reply != constants.UserLoggedInReply {
+		t.Fatalf("reauthentication: %v, %v", reply, err)
+	}
+	if reply, _ := fileTransfer(t, session, pi.MakeStorCmd("file"), "overwrite"); reply != constants.FileUnavailableReply {
+		t.Fatal(reply)
+	}
+	if reply, contents := fileTransfer(t, session, pi.MakeRetrCmd("file"), ""); reply != constants.FileTransferSuccessfulReply || string(contents) != "other user" {
+		t.Fatalf("other user's root or permissions: %q, %v", contents, reply)
+	}
+	cmd = pi.MakeUserCmd(constants.DEFAULT_USER)
+	if reply, err := session.RouteHandler(&cmd); err != nil || reply != constants.UsernameOkReply {
+		t.Fatalf("USER: %v, %v", reply, err)
+	}
+	cmd = pi.MakePassCmd("wrong")
+	if reply, err := session.RouteHandler(&cmd); err != nil || reply != constants.NotLoggedInReply || session.root != nil || session.account != nil {
+		t.Fatalf("failed reauthentication retained access: %v, %v", reply, err)
 	}
 }
 
