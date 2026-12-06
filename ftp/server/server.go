@@ -466,7 +466,7 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 		session.Type,
 		session.Mode,
 		session.Structure,
-		retrieveHelper,
+		RetrieveHelper,
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
@@ -518,7 +518,7 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		session.Type,
 		session.Mode,
 		session.Structure,
-		storeHelper,
+		StoreHelper,
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
@@ -641,7 +641,7 @@ func (session *controlSession) dataSessionHandler(
 	doneChan <- true
 }
 
-func retrieveHelper(
+func RetrieveHelper(
 	conn net.Conn,
 	file *os.File,
 	fileType pi.TypeCode,
@@ -777,7 +777,7 @@ func retrieveHelper(
 	return nil
 }
 
-func storeHelper(
+func StoreHelper(
 	conn net.Conn,
 	file *os.File,
 	fileType pi.TypeCode,

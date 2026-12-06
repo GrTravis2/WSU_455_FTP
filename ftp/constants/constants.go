@@ -16,6 +16,10 @@ const DEFAULT_ROOT_DIR string = "ftp-data"
 
 const PASV_REPLY_CODE uint32 = 227
 
+// Testing Constants
+
+const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
+
 /* Constant Replies */
 var ServiceReadyReply = pi.MakeFTPReply(220, "Service ready")
 var UsernameOkReply = pi.MakeFTPReply(331, "User name ok, need password")

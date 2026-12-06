@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 	"unicode"
 
 	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
+	"wsu455ftp/ftp/server"
 	nvtascii "wsu455ftp/telnet/nvt-ascii"
 )
 
@@ -180,7 +182,7 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 	return nil
 }
 
-func (client *clientSession) Retrieve(path string) error {
+func (client *clientSession) Retrieve(localPath string, remotePath string) error {
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -200,13 +202,14 @@ func (client *clientSession) Retrieve(path string) error {
 	return fileOperationHelper(
 		client,
 		dataConn,
-		path,
-		pi.MakeRetrCmd(path),
-		retrieveHelper,
+		localPath,
+		pi.MakeRetrCmd(remotePath),
+		// retrieve a file from the server and "store" locally
+		server.StoreHelper,
 	)
 }
 
-func (client *clientSession) Store(path string) error {
+func (client *clientSession) Store(localPath string, remotePath string) error {
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -226,9 +229,10 @@ func (client *clientSession) Store(path string) error {
 	return fileOperationHelper(
 		client,
 		dataConn,
-		path,
-		pi.MakeStorCmd(path),
-		storeHelper,
+		localPath,
+		pi.MakeStorCmd(remotePath),
+		// client is "retrieving" a local file and storing on server
+		server.RetrieveHelper,
 	)
 }
 
@@ -237,7 +241,7 @@ func fileOperationHelper(
 	dataConn net.Conn,
 	path string,
 	cmd pi.FTPCommand,
-	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+	dataHandlerFn func(net.Conn, *os.File, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
@@ -251,9 +255,25 @@ func fileOperationHelper(
 	if reply.Code != constants.FileStatusOkReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
-	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
+	_, err = os.Stat(path)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
+			return constants.ErrFileNotFound
+		}
+		// must be a retrieve command
+	}
+	var file *os.File = nil
+	if cmd.Token == pi.STOR {
+		file, err = os.OpenFile(path, os.O_RDONLY, 0o644)
+	} else {
+		file, err = os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	}
+	if err != nil { // some misc error
+		return fmt.Errorf("%w: %w", constants.ErrFileNotFound, err)
+	}
+	err = dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	if err != nil { // error in retrieve file operation
-		return fmt.Errorf("File operation failed failed: %v", reply.String())
+		return err
 	}
 	dataConn.Close() // close connection to trigger server reply
 	reply, err = common.WaitForReply(client.openConn, &client.reader)
@@ -263,24 +283,24 @@ func fileOperationHelper(
 	return nil
 }
 
-func retrieveHelper(
-	conn net.Conn,
-	path string,
-	fileType pi.TypeCode,
-	fileMode pi.ModeCode,
-	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
-	return nil
-}
+// func RetrieveHelper(
+// 	conn net.Conn,
+// 	file *os.File,
+// 	fileType pi.TypeCode,
+// 	fileMode pi.ModeCode,
+// 	fileStructure pi.StructureCode,
+// ) error {
+// 	// common.NotImplementedError()
+// 	return nil
+// }
 
-func storeHelper(
-	conn net.Conn,
-	path string,
-	fileType pi.TypeCode,
-	fileMode pi.ModeCode,
-	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
-	return nil
-}
+// func StoreHelper(
+// 	conn net.Conn,
+// 	file *os.File,
+// 	fileType pi.TypeCode,
+// 	fileMode pi.ModeCode,
+// 	fileStructure pi.StructureCode,
+// ) error {
+// 	// common.NotImplementedError()
+// 	return nil
+// }
