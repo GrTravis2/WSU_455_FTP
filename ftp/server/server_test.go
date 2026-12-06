@@ -5,6 +5,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -227,6 +228,8 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		reply    string
 		caseName string
 	}{
+		{"RETR report.txt", constants.DataConnectionFailToOpenReply.String(), "RETR before PASV"},
+		{"STOR report.txt", constants.DataConnectionFailToOpenReply.String(), "STOR before PASV"},
 		{"UNKNOWN", "500 Syntax error, command unrecognized\r\n", "unknown cmd"},
 		{"TYPE X", "501 Syntax error in parameters or arguments\r\n", "basic type"},
 		{"MODE X", "501 Syntax error in parameters or arguments\r\n", "basic mode"},
@@ -290,6 +293,66 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		t.Fatalf("expected EOF after QUIT, found byte %q and error %v", b, err)
 	}
 	wait()
+}
+
+func TestTransferCancellation(t *testing.T) {
+	for _, phase := range []string{"accept RETR", "accept STOR", "upload", "download"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			if phase == "download" {
+				if err := os.WriteFile(filepath.Join(dir, "file"), MakePayload(8*1024*1024), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			control, client := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(3 * time.Second))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			session := makeDefaultControlSession(control)
+			session.ctx, session.dataConnListener = ctx, listener
+			session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, true, true}
+			wait := startControlSession(t, session)
+			reader := bufio.NewReader(client)
+			readControlReply(t, reader, constants.ServiceReadyReply.String(), phase)
+			if _, err := io.WriteString(client, "USER user\r\nPASS password\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			readControlReply(t, reader, constants.UsernameOkReply.String(), phase)
+			readControlReply(t, reader, constants.UserLoggedInReply.String(), phase)
+			if !strings.HasPrefix(phase, "accept") {
+				data, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer data.Close()
+				if err := data.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := "RETR file\r\n"
+			if phase == "upload" || phase == "accept STOR" {
+				command = "STOR file\r\n"
+			}
+			if _, err := io.WriteString(client, command); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(phase, "accept") {
+				readControlReply(t, reader, constants.FileStatusOkReply.String(), phase)
+			}
+			cancel()
+			control.Close()
+			wait()
+			if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("passive listener remained open: %v", err)
+			}
+		})
+	}
 }
 
 func TestControlSessionHandlers(t *testing.T) {
