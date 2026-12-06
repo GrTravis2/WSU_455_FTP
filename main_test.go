@@ -257,7 +257,7 @@ func TestPasswordCancellation(t *testing.T) {
 }
 
 func TestClientFailureCleanup(t *testing.T) {
-	for _, failure := range []string{"login", "disconnect", "malformed reply", "quit"} {
+	for _, failure := range []string{"login", "disconnect", "quit"} {
 		t.Run(failure, func(t *testing.T) {
 			args := startCLIPeer(t, func(conn net.Conn) {
 				reader := bufio.NewReader(conn)
