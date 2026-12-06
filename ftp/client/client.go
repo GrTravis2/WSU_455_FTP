@@ -270,6 +270,7 @@ func fileOperationHelper(
 	if err != nil { // some misc error
 		return fmt.Errorf("%w: %w", constants.ErrFileNotFound, err)
 	}
+	defer file.Close()
 	err = dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	if err != nil { // error in retrieve file operation
 		return err
