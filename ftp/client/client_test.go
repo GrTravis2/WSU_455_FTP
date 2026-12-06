@@ -326,6 +326,7 @@ func TestClientStore(t *testing.T) {
 		{"dog1.jpg", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple jpg"},
 		{"GoDZILLA.png", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple png"},
 		{"rowley.gif", pi.IMAGE, pi.NONE, 0, pi.FILE, "high quality gif"},
+		{"despair.gif", pi.IMAGE, pi.NONE, 0, pi.FILE, "Gavin's favorite gif"},
 		{"german1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "simple txt"},
 		{"technical1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "longer txt"},
 	}
