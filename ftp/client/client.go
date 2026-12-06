@@ -245,16 +245,7 @@ func fileOperationHelper(
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
 	defer dataConn.Close()
-	// send command and catch responses
-	reply, err := client.sendCmd(cmd)
-	if err != nil {
-		return err
-	}
-	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
-	}
-	_, err = os.Stat(path)
+	_, err := os.Stat(path)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
 			return constants.ErrFileNotFound
@@ -271,6 +262,15 @@ func fileOperationHelper(
 		return fmt.Errorf("%w: %w", constants.ErrFileNotFound, err)
 	}
 	defer file.Close()
+	// send command and catch responses
+	reply, err := client.sendCmd(cmd)
+	if err != nil {
+		return err
+	}
+	// check if data transfer started
+	if reply.Code != constants.FileStatusOkReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
+	}
 	err = dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	if err != nil { // error in retrieve file operation
 		return err
