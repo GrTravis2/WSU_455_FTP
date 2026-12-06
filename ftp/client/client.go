@@ -181,7 +181,7 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 	return nil
 }
 
-func (client *clientSession) Retrieve(localPath string, remotePath string) error {
+func (client *clientSession) Retrieve(path string) error {
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -201,14 +201,14 @@ func (client *clientSession) Retrieve(localPath string, remotePath string) error
 	return fileOperationHelper(
 		client,
 		dataConn,
-		localPath,
-		pi.MakeRetrCmd(remotePath),
+		path,
+		pi.MakeRetrCmd(path),
 		// retrieve a file from the server and "store" locally
 		common.StoreHelper,
 	)
 }
 
-func (client *clientSession) Store(localPath string, remotePath string) error {
+func (client *clientSession) Store(path string) error {
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -228,8 +228,8 @@ func (client *clientSession) Store(localPath string, remotePath string) error {
 	return fileOperationHelper(
 		client,
 		dataConn,
-		localPath,
-		pi.MakeStorCmd(remotePath),
+		path,
+		pi.MakeStorCmd(path),
 		// client is "retrieving" a local file and storing on server
 		common.RetrieveHelper,
 	)

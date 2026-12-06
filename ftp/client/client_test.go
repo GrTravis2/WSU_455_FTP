@@ -352,14 +352,24 @@ func TestClientStore(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		dstFile, err := os.CreateTemp(".", "*-STOR")
+		if err != nil {
+			t.Fatalf("failed to create temp file for recv'ing data: %v", err)
+		}
+		srcFile.Seek(0, io.SeekStart) // reset file
+		_, err = io.Copy(dstFile, srcFile)
+		if err != nil {
+			t.Fatalf("%s case: unable to read from src file: %v", tc.caseName, err)
+		}
+		dstFile.Close()
 		srcFile.Close()
 
-		err = client.Store(path, filepath.Base(path))
+		err = client.Store(filepath.Base(dstFile.Name()))
 		if err != nil {
 			t.Fatalf("%s case: store failed %v", tc.caseName, err)
 		}
 		received := sha256.New()
-		file, err := os.Open("./" + constants.DEFAULT_ROOT_DIR + "/" + tc.fileName)
+		file, err := os.Open("./" + constants.DEFAULT_ROOT_DIR + "/" + filepath.Base(dstFile.Name()))
 		if err != nil {
 			t.Fatalf("%s case: failed to open received file", tc.caseName)
 		}
@@ -436,17 +446,12 @@ func TestClientRetrieve(t *testing.T) {
 		}
 
 		// do the same using the helper to test
-		temp, err := os.CreateTemp("", "*-RETR") // temp file to recv data into
-		if err != nil {
-			t.Fatalf("unable to create temp file to store retrieved file: %v", err)
-		}
-		temp.Close()
-		err = client.Retrieve(temp.Name(), filepath.Base(path))
+		err = client.Retrieve(filepath.Base(path))
 		if err != nil {
 			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
 		}
 		received := sha256.New()
-		file, err := os.Open(temp.Name()) // open the file contents and write to hash
+		file, err := os.Open(filepath.Base(path)) // open the file contents and write to hash
 		if err != nil {
 			t.Fatalf("%s case: failed to open received file", tc.caseName)
 		}
