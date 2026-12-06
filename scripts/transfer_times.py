@@ -37,14 +37,17 @@ def main() -> None:
         csv_file.writelines(
             map(
                 log_to_csv,
-                filter(
-                    lambda d: "filePath" in d and d["file-size"] > 0,
-                    map(
-                        json.loads,
-                        log_file.readlines(),
-                    )
+                sorted(
+                    filter(
+                        lambda d: "filePath" in d and d["file-size"] > 0,
+                        map(
+                            json.loads,
+                            log_file.readlines(),
+                        )
+                    ),
+                    key=lambda d: d["file-size"]
                 )
-            )
+            ),
         )
 
 if __name__ == "__main__":
