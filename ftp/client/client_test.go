@@ -420,7 +420,7 @@ func TestClientRetrieve(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		// apply specific file settings
+		// apply specific file settings before test
 		err := client.SetType(tc.fileType, tc.fileFormat, tc.fileByteSize)
 		if err != nil {
 			t.Fatalf("unable to set file type: %v", err)
@@ -444,7 +444,7 @@ func TestClientRetrieve(t *testing.T) {
 		}
 
 		// do the same using the helper to test
-		temp, err := os.CreateTemp("", "*-RETR")
+		temp, err := os.CreateTemp("", "*-RETR") // temp file to recv data into
 		if err != nil {
 			t.Fatalf("unable to create temp file to store retrieved file: %v", err)
 		}
@@ -454,7 +454,7 @@ func TestClientRetrieve(t *testing.T) {
 			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
 		}
 		received := sha256.New()
-		file, err := os.Open(temp.Name())
+		file, err := os.Open(temp.Name()) // open the file contents and write to hash
 		if err != nil {
 			t.Fatalf("%s case: failed to open received file", tc.caseName)
 		}

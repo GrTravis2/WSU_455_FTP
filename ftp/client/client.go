@@ -15,7 +15,6 @@ import (
 	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
-	"wsu455ftp/ftp/server"
 	nvtascii "wsu455ftp/telnet/nvt-ascii"
 )
 
@@ -205,7 +204,7 @@ func (client *clientSession) Retrieve(localPath string, remotePath string) error
 		localPath,
 		pi.MakeRetrCmd(remotePath),
 		// retrieve a file from the server and "store" locally
-		server.StoreHelper,
+		common.StoreHelper,
 	)
 }
 
@@ -232,7 +231,7 @@ func (client *clientSession) Store(localPath string, remotePath string) error {
 		localPath,
 		pi.MakeStorCmd(remotePath),
 		// client is "retrieving" a local file and storing on server
-		server.RetrieveHelper,
+		common.RetrieveHelper,
 	)
 }
 
@@ -282,25 +281,3 @@ func fileOperationHelper(
 	}
 	return nil
 }
-
-// func RetrieveHelper(
-// 	conn net.Conn,
-// 	file *os.File,
-// 	fileType pi.TypeCode,
-// 	fileMode pi.ModeCode,
-// 	fileStructure pi.StructureCode,
-// ) error {
-// 	// common.NotImplementedError()
-// 	return nil
-// }
-
-// func StoreHelper(
-// 	conn net.Conn,
-// 	file *os.File,
-// 	fileType pi.TypeCode,
-// 	fileMode pi.ModeCode,
-// 	fileStructure pi.StructureCode,
-// ) error {
-// 	// common.NotImplementedError()
-// 	return nil
-// }

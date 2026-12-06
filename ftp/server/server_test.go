@@ -18,6 +18,7 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
 )
@@ -491,7 +492,7 @@ func RunRetrieveHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := RetrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.RetrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -643,7 +644,7 @@ func RunStoreHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := StoreHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.StoreHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -971,7 +972,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		_, err := io.WriteString(peer, "one\xff\x03")
 		done <- err
 	}()
-	if err := StoreHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
+	if err := common.StoreHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
 		t.Fatalf("closed destination: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -983,7 +984,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := RetrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
+	if err := common.RetrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
 		t.Fatalf("closed receiver: %v", err)
 	}
 }
