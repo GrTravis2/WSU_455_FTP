@@ -271,12 +271,15 @@ func fileOperationHelper(
 	if reply.Code != constants.FileStatusOkReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
-	err = dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
-	if err != nil { // error in retrieve file operation
-		return err
-	}
+	dataErr := dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	dataConn.Close() // close connection to trigger server reply
 	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	if dataErr != nil {
+		return dataErr
+	}
+	if err != nil {
+		return errors.Join(err, constants.ErrDataServerIssue)
+	}
 	if reply.Code != constants.FileTransferSuccessfulReply.Code {
 		return fmt.Errorf("File operation failed: %v", reply.String())
 	}
