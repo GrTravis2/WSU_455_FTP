@@ -30,6 +30,8 @@ const commandHelp = `Commands (case insensitive):
   TYPE <A [N|T|C]|E [N|T|C]|I|L byte-size>
   MODE <S|B|C>
   STRU <F|R|P>
+  STOR <relative path>
+  RETR <relative path>
   QUIT
   HELP
 Settings depend on server support. PORT, RETR, and STOR are unavailable.
@@ -185,7 +187,7 @@ func runClient(ctx context.Context, host, port, user string, input io.Reader, ou
 		// Only implemented client methods are dispatched, never raw commands.
 		command := strings.ToUpper(strings.Fields(line)[0])
 		switch command {
-		case "TYPE", "MODE", "STRU", "QUIT":
+		case "TYPE", "MODE", "STRU", "QUIT", "STOR", "RETR":
 		default:
 			fmt.Fprintln(output, "Command unavailable; type HELP for supported commands.")
 			continue
@@ -204,6 +206,13 @@ func runClient(ctx context.Context, host, port, user string, input io.Reader, ou
 			err = session.SetMode(cmd.Args.(pi.ModeArgs).Code)
 		case pi.STRU:
 			err = session.SetStru(cmd.Args.(pi.StructureArgs).Code)
+		case pi.STOR:
+			args := cmd.Args.(pi.StorArgs)
+			err = session.Store(args.Path)
+		case pi.RETR:
+			args := cmd.Args.(pi.RetrArgs)
+			err = session.Retrieve(args.Path)
+
 		case pi.QUIT:
 			return session.Quit()
 		}
