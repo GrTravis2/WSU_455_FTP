@@ -8,7 +8,7 @@ def log_to_csv(d: dict[str, object]) -> str:
     """Take in a single log entry line and convert it to a single CSV line."""
     # CSV Line will have the following fields
     # FileName,FileSize,TransferTime,FileOp
-    return ",".join(map(str, (d["filePath"], d["file-size"], d["transaction-duration-ms"], d["file-operation"]))) + "\n"
+    return ",".join(map(str, (d["file-path"], d["file-size"], d["transaction-duration-ms"], d["file-operation"]))) + "\n"
 
 def main() -> None:
     parser = argparse.ArgumentParser(
@@ -39,7 +39,7 @@ def main() -> None:
                 log_to_csv,
                 sorted(
                     filter(
-                        lambda d: "filePath" in d and d["file-size"] > 0,
+                        lambda d: "file-path" in d and d["file-size"] > 0,
                         map(
                             json.loads,
                             log_file.readlines(),

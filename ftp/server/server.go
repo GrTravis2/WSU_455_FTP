@@ -37,6 +37,8 @@ type controlSession struct {
 	dataChan         chan transferJob
 	account          *userAccount
 	root             *os.Root
+	ctx              context.Context
+	user             string
 }
 
 type userAccount struct {
@@ -67,6 +69,7 @@ func makeDefaultControlSession(
 			Password: constants.DEFAULT_PASS, RootDir: constants.DEFAULT_ROOT_DIR, CanUpload: true, CanDownload: true,
 		}},
 		dataChan: make(chan transferJob, 32),
+		ctx:      context.Background(),
 	}
 }
 
@@ -84,7 +87,7 @@ func slogInfoDataSession(msg string, conn net.Conn, filePath string, fileOp pi.F
 		msg,
 		"data-session-local", sessionServerSide,
 		"data-session-remote", sessionClientSide,
-		"filePath", filePath,
+		"file-path", filePath,
 		"file-operation", fileOp.String(),
 		"transaction-duration-ms", fmt.Sprintf("%.3f", float64(duration)/float64(time.Millisecond)), // fmt in sec down to ms
 		"file-size", fileSize,
@@ -142,6 +145,7 @@ func Run(
 			} else {
 				// spin off a control session thread
 				default_session := makeDefaultControlSession(conn)
+				default_session.ctx = ctx
 				mutex.Lock()
 				active_sessions[conn] = struct{}{} // add reference to active sessions
 				cleanupWg.Add(1)
@@ -224,7 +228,9 @@ func controlSessionHandler(
 	if !authenticated {
 		// sessions terminating dont handle errs, send and return
 		slogInfoControlSession("auth failed", session.controlConn, "", constants.NotLoggedInReply.String())
-		common.SendReply(session.controlConn, constants.NotLoggedInReply)
+		if !session.Done {
+			common.SendReply(session.controlConn, constants.NotLoggedInReply)
+		}
 		return
 	}
 	slogInfoControlSession("auth successful", session.controlConn, "", constants.UserLoggedInReply.String())
@@ -280,7 +286,30 @@ func controlSessionHandler(
 // Authenticate a client with a valid USER and PASS command, return true if
 // login successful, false otherwise.
 func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Reader) bool {
-	msg, err := reader.ReadString('\n')
+	readCommand := func() (string, error) {
+		for {
+			msg, err := reader.ReadString('\n')
+			if err != nil {
+				return msg, err
+			}
+			cmds, err := pi.Interpret(msg)
+			if err != nil || len(cmds) != 1 || (cmds[0].Token != pi.NOOP && cmds[0].Token != pi.QUIT) {
+				return msg, nil
+			}
+			reply, err := session.RouteHandler(&cmds[0])
+			if err != nil {
+				return "", err
+			}
+			if err := common.SendReply(conn, reply); err != nil {
+				session.Done = true
+				return "", err
+			}
+			if session.Done {
+				return "", io.EOF
+			}
+		}
+	}
+	msg, err := readCommand()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
 		return false
@@ -306,7 +335,7 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 	if err := common.SendReply(conn, constants.UsernameOkReply); err != nil {
 		return false
 	}
-	msg, err = reader.ReadString('\n')
+	msg, err = readCommand()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error reading client command: %v", err)
 		return false
@@ -322,7 +351,6 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 		return false
 	}
 	slogInfoControlSession("command received", session.controlConn, cmds[0].String(), "")
-	slog.Info("password received", "clientHandler", session.controlConn.LocalAddr().String(), "cmd", cmds)
 	passArgs, _ := cmds[0].Args.(pi.PassArgs)
 	reply, err := session.PassHandler(user, &passArgs)
 	return err == nil && reply.Code == constants.UserLoggedInReply.Code
@@ -336,13 +364,16 @@ func (session *controlSession) RouteHandler(cmd *pi.FTPCommand) (pi.FTPReply, er
 	var err error = nil
 	switch cmd.Token {
 	case pi.USER:
-		// User changes revoke file access until reauthentication is implemented.
 		args, _ := cmd.Args.(pi.UserArgs)
 		reply, err = session.UserHandler(&args)
 	case pi.PASS:
-		session.closeFileAccess()
-		reply = pi.MakeFTPReply(530, "Login failed. PASS command must follow a USER command")
-		err = nil
+		args, _ := cmd.Args.(pi.PassArgs)
+		if session.user == "" {
+			session.closeFileAccess()
+			reply = pi.MakeFTPReply(530, "Login failed. PASS command must follow a USER command")
+		} else {
+			reply, err = session.PassHandler(session.user, &args)
+		}
 	case pi.QUIT:
 		reply, err = session.QuitHandler()
 	case pi.PORT:
@@ -385,6 +416,7 @@ func (session *controlSession) UserHandler(args *pi.UserArgs) (pi.FTPReply, erro
 	if !found {
 		return constants.NotLoggedInReply, nil
 	}
+	session.user = args.Username
 	return constants.UsernameOkReply, nil
 }
 
@@ -410,6 +442,7 @@ func (session *controlSession) closeFileAccess() {
 		session.root = nil
 	}
 	session.account = nil
+	session.user = ""
 }
 
 func (session *controlSession) fileAccessReply(upload bool) pi.FTPReply {
@@ -487,19 +520,24 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 		return reply, nil
 	}
 	if session.dataConnListener == nil {
-		return constants.DataConnectionFailToOpenReply,
-			constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+	defer stopListener()
 	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		return constants.DataConnectionFailToOpenReply,
-			constants.ErrDataConnectionNotEstablished
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
+	defer func() { <-done }()
 	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
@@ -537,21 +575,24 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		return reply, nil
 	}
 	if session.dataConnListener == nil {
-		return constants.DataConnectionFailToOpenReply,
-			constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+	stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+	defer stopListener()
 	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
 		session.dataConnListener.Close()
 		session.dataConnListener = nil
-		return constants.DataConnectionFailToOpenReply,
-			constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
+	defer func() { <-done }()
 	go session.dataSessionHandler(
 		dataConn,
 		session.dataChan,
@@ -651,7 +692,10 @@ func (session *controlSession) dataSessionHandler(
 	fileStructure pi.StructureCode,
 	dataHandlerFn func(net.Conn, *os.File, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) {
+	defer func() { doneChan <- true }()
 	defer dataConn.Close()
+	stop := context.AfterFunc(session.ctx, func() { dataConn.Close() })
+	defer stop()
 
 	if (fileType != pi.ASCII && fileType != pi.IMAGE) || fileMode != pi.STREAM ||
 		(fileStructure != pi.FILE && (fileStructure != pi.RECORD || fileType != pi.ASCII)) {
