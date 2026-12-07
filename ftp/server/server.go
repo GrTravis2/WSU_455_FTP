@@ -113,7 +113,7 @@ func Run(
 	if err != nil && !errors.Is(err, os.ErrExist) {
 		return fmt.Errorf("Failed to create logging directory: %v", err)
 	}
-	logFile, err := os.Create(filepath.Join("logs", fmt.Sprintf("%s-server-run.log", time.Now().Format("01-02_15:04:05"))))
+	logFile, err := os.Create(filepath.Join("logs", fmt.Sprintf("%s-server-run.log", time.Now().Format("01-02_15-04-05"))))
 	if err != nil {
 		return fmt.Errorf("Failed to create logging file: %v", err)
 	}
@@ -718,11 +718,6 @@ func (session *controlSession) dataSessionHandler(
 	before := time.Now().UTC()
 	err = dataHandlerFn(dataConn, file, fileType, fileMode, fileStructure)
 	after := time.Now().UTC()
-	info, _ := file.Stat()
-	slogInfoDataSession("file transfer complete", dataConn, path, fileOp, after.Sub(before), info.Size())
-	if closeErr := file.Close(); closeErr != nil {
-		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
-	}
 	if err != nil { // error occurred handling file
 		reply, err := mapFileOpsErrorToFTPReply(err)
 		if err != nil { // this error has no registered supply
@@ -731,6 +726,11 @@ func (session *controlSession) dataSessionHandler(
 		dataChan <- transferJob{fileOp, path, reply}
 		return
 	}
+	info, _ := file.Stat()
+	if closeErr := file.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
+	}
+	slogInfoDataSession("file transfer complete", dataConn, path, fileOp, after.Sub(before), info.Size())
 	dataChan <- transferJob{fileOp, path, constants.FileTransferSuccessfulReply} // success
 	doneChan <- true
 }
