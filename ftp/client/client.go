@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"time"
 	"unicode"
 
@@ -202,7 +203,8 @@ func (client *clientSession) Retrieve(path string) error {
 		dataConn,
 		path,
 		pi.MakeRetrCmd(path),
-		retrieveHelper,
+		// retrieve a file from the server and "store" locally
+		common.StoreHelper,
 	)
 }
 
@@ -228,7 +230,8 @@ func (client *clientSession) Store(path string) error {
 		dataConn,
 		path,
 		pi.MakeStorCmd(path),
-		storeHelper,
+		// client is "retrieving" a local file and storing on server
+		common.RetrieveHelper,
 	)
 }
 
@@ -237,11 +240,22 @@ func fileOperationHelper(
 	dataConn net.Conn,
 	path string,
 	cmd pi.FTPCommand,
-	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+	dataHandlerFn func(net.Conn, *os.File, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
 	defer dataConn.Close()
+	info, err := os.Stat(path)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
+			return constants.ErrFileNotFound
+		}
+		// must be a retrieve command
+	}
+	// we don't support STOR/RETR on a directory, return early
+	if !errors.Is(err, os.ErrNotExist) && info.IsDir() {
+		return constants.ErrPathIsADirectory
+	}
 	// send command and catch responses
 	reply, err := client.sendCmd(cmd)
 	if err != nil {
@@ -251,36 +265,27 @@ func fileOperationHelper(
 	if reply.Code != constants.FileStatusOkReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
-	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
-	if err != nil { // error in retrieve file operation
-		return fmt.Errorf("File operation failed failed: %v", reply.String())
+	var file *os.File = nil
+	if cmd.Token == pi.STOR {
+		file, err = os.OpenFile(path, os.O_RDONLY, 0o644)
+	} else {
+		file, err = os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
 	}
+	if err != nil { // some misc error
+		return fmt.Errorf("%w: %w", constants.ErrFileNotFound, err)
+	}
+	defer file.Close()
+	dataErr := dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	dataConn.Close() // close connection to trigger server reply
 	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	if dataErr != nil {
+		return dataErr
+	}
+	if err != nil {
+		return errors.Join(err, constants.ErrDataServerIssue)
+	}
 	if reply.Code != constants.FileTransferSuccessfulReply.Code {
 		return fmt.Errorf("File operation failed: %v", reply.String())
 	}
-	return nil
-}
-
-func retrieveHelper(
-	conn net.Conn,
-	path string,
-	fileType pi.TypeCode,
-	fileMode pi.ModeCode,
-	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
-	return nil
-}
-
-func storeHelper(
-	conn net.Conn,
-	path string,
-	fileType pi.TypeCode,
-	fileMode pi.ModeCode,
-	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
 	return nil
 }

@@ -2,12 +2,14 @@ package client
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -303,6 +305,10 @@ func TestClientLogin(t *testing.T) {
 }
 
 func TestClientStore(t *testing.T) {
+	ABS_ARTIFACT_DIR, err := filepath.Abs(constants.ARTIFACT_DIR)
+	if err != nil {
+		t.Fatalf("artifact directory not found: %v", err)
+	}
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
 	client, err := NewSession(constants.DEFAULT_USER, constants.DEFAULT_PASS, DUMMY_IP, DUMMPY_PORT)
 	if err != nil {
@@ -310,34 +316,87 @@ func TestClientStore(t *testing.T) {
 	}
 
 	var testCases = []struct {
-		fileName string
-		caseName string
+		fileName      string
+		fileType      pi.TypeCode
+		fileFormat    pi.FormatCode
+		fileByteSize  uint8
+		fileStructure pi.StructureCode
+		caseName      string
 	}{
-		{"file1.txt", "simple file"},
+		{"dog1.jpg", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple jpg"},
+		{"GoDZILLA.png", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.NONE, 0, pi.FILE, "high quality gif"},
+		{"despair.gif", pi.IMAGE, pi.NONE, 0, pi.FILE, "Gavin's favorite gif"},
+		{"german1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "simple txt"},
+		{"technical1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "longer txt"},
 	}
 
 	for _, tc := range testCases {
-		// NOTE: '*' is replaced by a unique hash by temp file creator
-		temp, err := os.CreateTemp("", fmt.Sprintf("*-%s", tc.fileName))
+		// apply specific file settings
+		err := client.SetType(tc.fileType, tc.fileFormat, tc.fileByteSize)
 		if err != nil {
-			t.Fatalf("Unable to create tempfile: %v", err)
+			t.Fatalf("unable to set file type: %v", err)
 		}
-		defer os.Remove(temp.Name())
+		err = client.SetStru(tc.fileStructure)
+		if err != nil {
+			t.Fatalf("unable to set file structure: %v", err)
+		}
+		// Open file and compute size and hash to check
+		// against helper later
+		expected := sha256.New()
+		path := filepath.Join(ABS_ARTIFACT_DIR, tc.fileName)
+		srcFile, err := os.Open(path)
+		if err != nil {
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
+		}
+		_, err = io.Copy(expected, srcFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dstFile, err := os.CreateTemp(".", "*-STOR")
+		if err != nil {
+			t.Fatalf("failed to create temp file for recv'ing data: %v", err)
+		}
+		srcFile.Seek(0, io.SeekStart) // reset file
+		_, err = io.Copy(dstFile, srcFile)
+		if err != nil {
+			t.Fatalf("%s case: unable to read from src file: %v", tc.caseName, err)
+		}
+		dstFile.Close()
+		srcFile.Close()
 
-		err = client.Store(tc.fileName)
+		err = client.Store(filepath.Base(dstFile.Name()))
 		if err != nil {
-			t.Fatalf("%s case: store failed: %v", tc.caseName, err)
+			t.Fatalf("%s case: store failed %v", tc.caseName, err)
+		}
+		received := sha256.New()
+		file, err := os.Open("./" + constants.DEFAULT_ROOT_DIR + "/" + filepath.Base(dstFile.Name()))
+		if err != nil {
+			t.Fatalf("%s case: failed to open received file", tc.caseName)
+		}
+		defer file.Close()
+		_, err = io.Copy(received, file)
+		if err != nil {
+			t.Fatalf("%s case: failed to digest received file", tc.caseName)
+		}
+
+		// compare content (using hash)
+		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+			t.Fatalf("%s case: received file contents do not match expected!", tc.caseName)
 		}
 	}
-	err = client.Quit()
-	if err != nil {
-		t.Fatalf("error quitting control session: %v", err)
-	}
-	// time.Sleep(20 * time.Second) // sleep to let TCP port be free'd (its not instant)
 }
 
 func TestClientRetrieve(t *testing.T) {
+	ABS_ARTIFACT_DIR, err := filepath.Abs(constants.ARTIFACT_DIR)
+	if err != nil {
+		t.Fatalf("artifact directory not found: %v", err)
+	}
 	startServer(t, DUMMY_IP, DUMMPY_PORT)
+	err = os.CopyFS(constants.DEFAULT_ROOT_DIR, os.DirFS(ABS_ARTIFACT_DIR))
+	if err != nil {
+		t.Fatalf("Unable to copy test artifact files to server dir: %v", err)
+	}
 	client, err := NewSession(
 		constants.DEFAULT_USER,
 		constants.DEFAULT_PASS,
@@ -349,30 +408,64 @@ func TestClientRetrieve(t *testing.T) {
 	}
 
 	var testCases = []struct {
-		fileName string
-		caseName string
+		fileName      string
+		fileType      pi.TypeCode
+		fileFormat    pi.FormatCode
+		fileByteSize  uint8
+		fileStructure pi.StructureCode
+		caseName      string
 	}{
-		{"file1.txt", "simple file"},
+		{"dog1.jpg", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple jpg"},
+		{"GoDZILLA.png", pi.IMAGE, pi.NONE, 0, pi.FILE, "simple png"},
+		{"rowley.gif", pi.IMAGE, pi.NONE, 0, pi.FILE, "high quality gif"},
+		{"german1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "simple txt"},
+		{"technical1.txt", pi.ASCII, pi.NONPRINT, 0, pi.FILE, "longer txt"},
 	}
 
 	for _, tc := range testCases {
-		// NOTE: '*' is replaced by a unique hash by temp file creator
-		temp, err := os.CreateTemp("", fmt.Sprintf("*-%s", tc.fileName))
+		// apply specific file settings before test
+		err := client.SetType(tc.fileType, tc.fileFormat, tc.fileByteSize)
 		if err != nil {
-			t.Fatalf("Unable to create tempfile: %v", err)
+			t.Fatalf("unable to set file type: %v", err)
 		}
-		defer os.Remove(temp.Name())
-		err = client.Store(tc.fileName)
+		err = client.SetStru(tc.fileStructure)
 		if err != nil {
-			t.Fatalf("%s case: setup store failed: %v", tc.caseName, err)
+			t.Fatalf("unable to set file structure: %v", err)
 		}
-		err = client.Retrieve(tc.fileName)
+		// Open file and compute size and hash to check
+		// against helper later
+		expected := sha256.New()
+		path := filepath.Join(ABS_ARTIFACT_DIR, tc.fileName)
+		srcFile, err := os.Open(path)
 		if err != nil {
-			t.Fatalf("%s case: Retrieve failed: %v", tc.caseName, err)
+			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
 		}
-	}
-	err = client.Quit()
-	if err != nil {
-		t.Fatalf("error quitting control session: %v", err)
+		_, err = io.Copy(expected, srcFile)
+		srcFile.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// do the same using the helper to test
+		err = client.Retrieve(filepath.Base(path))
+		if err != nil {
+			t.Fatalf("%s case: Retrieve helper failed %v", tc.caseName, err)
+		}
+		received := sha256.New()
+		file, err := os.Open(filepath.Base(path)) // open the file contents and write to hash
+		if err != nil {
+			t.Fatalf("%s case: failed to open received file", tc.caseName)
+		}
+		defer file.Close()
+		_, err = io.Copy(received, file)
+		if err != nil {
+			t.Fatalf("%s case: failed to digest received file", tc.caseName)
+		}
+
+		// compare content (using hash)
+		if !bytes.Equal(received.Sum(nil), expected.Sum(nil)) {
+			t.Fatalf("%s case: received file contents do not match expected!",
+				tc.caseName)
+		}
 	}
 }

@@ -19,13 +19,13 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
 )
 
 const ServerIP string = "127.0.0.1"
 const ServerPort string = "5678"
-const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
 
 // start a control session and check cleanup when it ends
 func startControlSession(t *testing.T, session controlSession) func() {
@@ -555,7 +555,7 @@ func RunRetrieveHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := retrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.RetrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -707,7 +707,7 @@ func RunStoreHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := storeHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.StoreHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -806,7 +806,7 @@ func TestRetrieveHelper(t *testing.T) {
 		// Open file and compute size and hash to check
 		// against helper later
 		expected := sha256.New()
-		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		path := filepath.Join(constants.ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
 			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
@@ -860,7 +860,7 @@ func TestStoreHelper(t *testing.T) {
 		// Open file and compute size and hash to check
 		// against helper later
 		expected := sha256.New()
-		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		path := filepath.Join(constants.ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
 			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
@@ -1035,7 +1035,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		_, err := io.WriteString(peer, "one\xff\x03")
 		done <- err
 	}()
-	if err := storeHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
+	if err := common.StoreHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
 		t.Fatalf("closed destination: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -1047,7 +1047,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := retrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
+	if err := common.RetrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
 		t.Fatalf("closed receiver: %v", err)
 	}
 }

@@ -16,6 +16,10 @@ const DEFAULT_ROOT_DIR string = "ftp-data"
 
 const PASV_REPLY_CODE uint32 = 227
 
+// Testing Constants
+
+const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
+
 /* Constant Replies */
 var ServiceReadyReply = pi.MakeFTPReply(220, "Service ready")
 var UsernameOkReply = pi.MakeFTPReply(331, "User name ok, need password")
@@ -29,6 +33,7 @@ var DataConnectionFailToOpenReply = pi.MakeFTPReply(425, "Can't open data connec
 var DataConnectionAbortedReply = pi.MakeFTPReply(426, "Connection closed; transfer aborted")
 var DataConnectionServerErrorReply = pi.MakeFTPReply(451, "Requested action aborted due to local server error")
 var FileUnavailableReply = pi.MakeFTPReply(550, "File unavailable")
+var NotAFileReply = pi.MakeFTPReply(550, "Path refers to a directory, not a file")
 var FileStatusOkReply = pi.MakeFTPReply(150, "File status ok; about to open data connection")
 var FileTransferSuccessfulReply = pi.MakeFTPReply(226, "Closing data connection, file transfer successful")
 
@@ -37,4 +42,5 @@ var ErrFailedDataConnection = errors.New("Unable to establish data connection")
 var ErrDataConnectionClosed = errors.New("Data connection closed unexpectedly")
 var ErrDataServerIssue = errors.New("Data transfer failed due to server error")
 var ErrFileNotFound = errors.New("Data transfer failed due file not found")
+var ErrPathIsADirectory = errors.New("Data transfer failed due directory path passed instead of a file")
 var ErrDataConnectionNotEstablished = errors.New("Data transfer failed, PASV command is required to establish PORT info")
