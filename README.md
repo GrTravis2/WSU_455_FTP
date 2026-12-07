@@ -60,3 +60,6 @@ the CLI.
 ```bash
 go test ./... # discovers and runs all tests from root down
 ```
+
+## Wireshark example run: 
+docs/examples/loopback-interoperability/example-run.md
