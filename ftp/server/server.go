@@ -26,6 +26,7 @@ import (
 type controlSession struct {
 	controlConn      net.Conn
 	dataConnListener net.Listener
+	acceptedEndpoint netip.AddrPort
 	Path             string
 	Type             pi.TypeCode
 	Mode             pi.ModeCode
@@ -398,7 +399,29 @@ func (session *controlSession) QuitHandler() (pi.FTPReply, error) {
 
 // handle PORT command
 func (session *controlSession) PortHandler(args *pi.PortArgs) (pi.FTPReply, error) {
-	return pi.FTPReply{}, nil
+	// Read the control peer so PORT cannot direct the server to another host.
+	remoteAddr := session.controlConn.RemoteAddr()
+	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
+	if !ok {
+		return pi.FTPReply{}, fmt.Errorf("control connection has a non-TCP remote address: %v", remoteAddr)
+	}
+	// Only allow the client to request a data connection back to its own IP.
+	if tcpAddr.IP.String() != args.Ip.String() {
+		return constants.InvalidArgumentsReply, nil
+	}
+	// TODO: Reject privileged destination ports to reduce FTP bounce risk.
+
+	// Switching to active mode makes any existing passive listener unnecessary.
+	if session.dataConnListener != nil {
+		if err := session.dataConnListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return pi.FTPReply{}, fmt.Errorf("closing passive data listener: %w", err)
+		}
+		session.dataConnListener = nil
+	}
+	// Save the target for RETR/STOR; the actual dial happens when a transfer starts.
+	session.acceptedEndpoint = netip.AddrPortFrom(args.Ip, args.Port)
+	// Acknowledge PORT now; this command only records the future data endpoint.
+	return constants.CommandOkReply, nil
 }
 
 // handle Type command

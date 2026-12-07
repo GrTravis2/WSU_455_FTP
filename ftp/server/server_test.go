@@ -202,6 +202,12 @@ func TestControlSessionFailedWrite(t *testing.T) {
 	}
 }
 
+// TODO: Replace the valid PORT case below with a TCP-backed test; this test uses net.Pipe.
+// TODO: Test that PORT from the control peer returns 200 and stores the requested endpoint.
+// TODO: Test that a mismatched peer IP is rejected without changing existing data state.
+// TODO: Test that an accepted PORT closes and clears an existing passive listener.
+// TODO: Test that PORT rejects privileged destination ports below 1024.
+// TODO: Test that a non-TCP control connection returns an error instead of panicking.
 func TestControlSessionErrorRecovery(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if err := os.Mkdir(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
