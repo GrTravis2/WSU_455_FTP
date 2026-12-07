@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"syscall"
@@ -71,6 +73,27 @@ func makeDefaultControlSession(
 	}
 }
 
+func slogInfoControlSession(msg string, conn net.Conn, cmd string, reply string) {
+	sessionServerSide := conn.LocalAddr().String()
+	sessionClientSide := conn.RemoteAddr().String()
+	slog.Info(msg, "client-session-local", sessionServerSide, "client-session-remote", sessionClientSide, "cmd", cmd, "reply", reply)
+}
+
+func slogInfoDataSession(msg string, conn net.Conn, filePath string, fileOp pi.FTPTokenType, duration time.Duration, fileSize int64) {
+	sessionServerSide := conn.LocalAddr().String()
+	sessionClientSide := conn.RemoteAddr().String()
+	time.Now()
+	slog.Info(
+		msg,
+		"data-session-local", sessionServerSide,
+		"data-session-remote", sessionClientSide,
+		"file-path", filePath,
+		"file-operation", fileOp.String(),
+		"transaction-duration-ms", fmt.Sprintf("%.3f", float64(duration)/float64(time.Millisecond)), // fmt in sec down to ms
+		"file-size", fileSize,
+	)
+}
+
 // FTP Server Entry Point
 func Run(
 	ctx context.Context,
@@ -86,6 +109,16 @@ func Run(
 	var serverAcceptingWg sync.WaitGroup // for tracking that server is done accepting new conns
 	var cleanupWg sync.WaitGroup         // for tracking that there are no active sessions left
 
+	err := os.Mkdir("logs", 0o700)
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("Failed to create logging directory: %v", err)
+	}
+	logFile, err := os.Create(filepath.Join("logs", fmt.Sprintf("%s-server-run.log", time.Now().Format("01-02_15-04-05"))))
+	if err != nil {
+		return fmt.Errorf("Failed to create logging file: %v", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(logFile, nil))
+	slog.SetDefault(logger) // log with global slog.Info so we can share logger across all client sessions
 	// create the FTP server lisenting on ip:port
 	server, err := net.Listen("tcp4", serverIP+":"+serverPort)
 	if err != nil {
@@ -182,7 +215,9 @@ func controlSessionHandler(
 		delete(active_sessions, session.controlConn)
 		mutex.Unlock()
 	}()
+	slogInfoControlSession("client connected", session.controlConn, "", "")
 	// send server greeting here to kick off control session (clients are expecting it)
+	slogInfoControlSession("service ready", session.controlConn, "", constants.ServiceReadyReply.String())
 	if err := common.SendReply(session.controlConn, constants.ServiceReadyReply); err != nil {
 		fmt.Fprintf(os.Stderr, "Unable to send greeting: %v", err)
 		return
@@ -192,11 +227,13 @@ func controlSessionHandler(
 	authenticated := session.authenticateUser(session.controlConn, reader)
 	if !authenticated {
 		// sessions terminating dont handle errs, send and return
+		slogInfoControlSession("auth failed", session.controlConn, "", constants.NotLoggedInReply.String())
 		if !session.Done {
 			common.SendReply(session.controlConn, constants.NotLoggedInReply)
 		}
 		return
 	}
+	slogInfoControlSession("auth successful", session.controlConn, "", constants.UserLoggedInReply.String())
 	if err := common.SendReply(session.controlConn, constants.UserLoggedInReply); err != nil {
 		return
 	}
@@ -225,7 +262,9 @@ func controlSessionHandler(
 
 		// for each parsed command, action it and then send reply back
 		for _, c := range cmds {
+			slogInfoControlSession("incoming cmd", session.controlConn, c.String(), "")
 			reply, err := session.RouteHandler(&c)
+			slogInfoControlSession("sending reply", session.controlConn, "", reply.String())
 			if err != nil { // handle err during cmd handling
 				if reply != (pi.FTPReply{}) { // if there is a reply attached send it
 					common.SendReply(session.controlConn, reply)
@@ -285,12 +324,14 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 		fmt.Fprintf(os.Stderr, "client should start with a single USER command: %v", err)
 		return false
 	}
+	slogInfoControlSession("command received", session.controlConn, cmds[0].String(), "")
 	userArgs, _ := cmds[0].Args.(pi.UserArgs)
 	user := userArgs.Username
 	_, found := session.MockDB[user]
 	if !found { // user not recognized
 		return false
 	}
+	slogInfoControlSession("username accepted", session.controlConn, "", constants.UsernameOkReply.String())
 	if err := common.SendReply(conn, constants.UsernameOkReply); err != nil {
 		return false
 	}
@@ -309,6 +350,7 @@ func (session *controlSession) authenticateUser(conn net.Conn, reader *bufio.Rea
 		fmt.Fprintf(os.Stderr, "client must follow a USER command with a single PASS command: %v", err)
 		return false
 	}
+	slogInfoControlSession("command received", session.controlConn, cmds[0].String(), "")
 	passArgs, _ := cmds[0].Args.(pi.PassArgs)
 	reply, err := session.PassHandler(user, &passArgs)
 	return err == nil && reply.Code == constants.UserLoggedInReply.Code
@@ -672,10 +714,10 @@ func (session *controlSession) dataSessionHandler(
 	// setup looks good, send intermediate reply before doing the actual transfer
 	dataChan <- transferJob{fileOp, path, constants.FileStatusOkReply}
 	// run the file transfer helper function passed
+	slogInfoDataSession("file transfer start", dataConn, path, fileOp, 0*time.Millisecond, 0)
+	before := time.Now().UTC()
 	err = dataHandlerFn(dataConn, file, fileType, fileMode, fileStructure)
-	if closeErr := file.Close(); closeErr != nil {
-		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
-	}
+	after := time.Now().UTC()
 	if err != nil { // error occurred handling file
 		reply, err := mapFileOpsErrorToFTPReply(err)
 		if err != nil { // this error has no registered supply
@@ -684,5 +726,11 @@ func (session *controlSession) dataSessionHandler(
 		dataChan <- transferJob{fileOp, path, reply}
 		return
 	}
+	info, _ := file.Stat()
+	if closeErr := file.Close(); closeErr != nil {
+		err = errors.Join(err, fmt.Errorf("%w: %w", constants.ErrDataServerIssue, closeErr))
+	}
+	slogInfoDataSession("file transfer complete", dataConn, path, fileOp, after.Sub(before), info.Size())
 	dataChan <- transferJob{fileOp, path, constants.FileTransferSuccessfulReply} // success
+	doneChan <- true
 }
