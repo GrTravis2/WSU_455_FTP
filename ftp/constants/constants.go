@@ -34,6 +34,7 @@ var DataConnectionAbortedReply = pi.MakeFTPReply(426, "Connection closed; transf
 var DataConnectionServerErrorReply = pi.MakeFTPReply(451, "Requested action aborted due to local server error")
 var FileUnavailableReply = pi.MakeFTPReply(550, "File unavailable")
 var NotAFileReply = pi.MakeFTPReply(550, "Path refers to a directory, not a file")
+var DataConnectionAlreadyOpenReply = pi.MakeFTPReply(125, "Data connection already open; transfer starting")
 var FileStatusOkReply = pi.MakeFTPReply(150, "File status ok; about to open data connection")
 var FileTransferSuccessfulReply = pi.MakeFTPReply(226, "Closing data connection, file transfer successful")
 

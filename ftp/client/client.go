@@ -262,7 +262,7 @@ func fileOperationHelper(
 		return err
 	}
 	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code {
+	if reply.Code != constants.FileStatusOkReply.Code && reply.Code != constants.DataConnectionAlreadyOpenReply.Code {
 		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
 	}
 	var file *os.File = nil
