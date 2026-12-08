@@ -117,8 +117,11 @@ func Run(
 	if err != nil {
 		return fmt.Errorf("Failed to create logging file: %v", err)
 	}
+	defer logFile.Close()
 	logger := slog.New(slog.NewJSONHandler(logFile, nil))
+	previousLogger := slog.Default()
 	slog.SetDefault(logger) // log with global slog.Info so we can share logger across all client sessions
+	defer slog.SetDefault(previousLogger)
 	// create the FTP server lisenting on ip:port
 	server, err := net.Listen("tcp4", serverIP+":"+serverPort)
 	if err != nil {
