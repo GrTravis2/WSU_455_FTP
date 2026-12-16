@@ -202,12 +202,8 @@ func TestControlSessionFailedWrite(t *testing.T) {
 	}
 }
 
-// TODO: Replace the valid PORT case below with a TCP-backed test; this test uses net.Pipe.
-// TODO: Test that PORT from the control peer returns 200 and stores the requested endpoint.
-// TODO: Test that a mismatched peer IP is rejected without changing existing data state.
-// TODO: Test that an accepted PORT closes and clears an existing passive listener.
-// TODO: Test that PORT rejects privileged destination ports below 1024.
-// TODO: Test that a non-TCP control connection returns an error instead of panicking.
+// TODO(active-ftp): Add TCP-backed PORT tests with a real control peer.
+// Cover same-peer acceptance, mismatched IP, privileged ports, and replacing an existing PASV listener.
 func TestControlSessionErrorRecovery(t *testing.T) {
 	t.Chdir(t.TempDir())
 	if err := os.Mkdir(constants.DEFAULT_ROOT_DIR, 0o700); err != nil {
@@ -276,7 +272,6 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		{"STRU P", "504 Command not implemented for that parameter\r\n", "STRU P"},
 		{"STRU", "501 Syntax error in parameters or arguments\r\n", "STRU"},
 		{"STRU F extra", "501 Syntax error in parameters or arguments\r\n", "STRU F extra"},
-		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
 		{"RETR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
 		{"STOR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
 	}

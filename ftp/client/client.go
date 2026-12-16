@@ -7,7 +7,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"os"
 	"time"
 	"unicode"
 
@@ -130,6 +132,8 @@ func (client *clientSession) Close() error {
 	return client.openConn.Close()
 }
 
+// TODO(active-ftp): Bind an IPv4 listener and send PORT with its actual port; close it on rejection and session close.
+// Tests: port 0 advertises the allocated port; invalid IP, rejected reply, and listener cleanup.
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
 	common.NotImplementedError()
 	return nil
@@ -181,6 +185,8 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
+	// TODO(active-ftp): Use the SetPort listener when configured; otherwise preserve the PASV path.
+	// Tests: active callback, preliminary reply ordering, accept timeout, cleanup, and PASV fallback.
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -207,6 +213,8 @@ func (client *clientSession) Retrieve(path string) error {
 }
 
 func (client *clientSession) Store(path string) error {
+	// TODO(active-ftp): Use the SetPort listener when configured; otherwise preserve the PASV path.
+	// Tests: active callback, preliminary reply ordering, accept timeout, cleanup, and PASV fallback.
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -235,52 +243,305 @@ func (client *clientSession) Store(path string) error {
 func fileOperationHelper(
 	client *clientSession,
 	dataConn net.Conn,
-	path string,
-	cmd pi.FTPCommand,
-	dataHandlerFn func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
+	localPath string,
+	transferCommand pi.FTPCommand,
+	transferHandler func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
+	// TODO(active-ftp): Accept data connections from a configured active listener.
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
 	defer dataConn.Close()
 	// send command and catch responses
-	reply, err := client.sendCmd(cmd)
+	transferReply, err := client.sendCmd(transferCommand)
 	if err != nil {
 		return err
 	}
 	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
+	if transferReply.Code != constants.FileStatusOkReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", transferReply.String())
 	}
-	err = dataHandlerFn(dataConn, path, client.Type, client.Mode, client.Structure)
-	if err != nil { // error in retrieve file operation
-		return fmt.Errorf("File operation failed failed: %v", reply.String())
+	transferErr := transferHandler(dataConn, localPath, client.Type, client.Mode, client.Structure)
+	closeErr := dataConn.Close() // close connection to trigger server reply
+	transferReply, err = common.WaitForReply(client.openConn, &client.reader)
+	if err != nil {
+		return fmt.Errorf("unable to read transfer result: %w", err)
 	}
-	dataConn.Close() // close connection to trigger server reply
-	reply, err = common.WaitForReply(client.openConn, &client.reader)
-	if reply.Code != constants.FileTransferSuccessfulReply.Code {
-		return fmt.Errorf("File operation failed: %v", reply.String())
+	if transferErr != nil {
+		return fmt.Errorf("file operation failed: %w (server reply: %s)", transferErr, transferReply.String())
+	}
+	if closeErr != nil {
+		return fmt.Errorf("unable to close data connection: %w", closeErr)
+	}
+	if transferReply.Code != constants.FileTransferSuccessfulReply.Code {
+		return fmt.Errorf("File operation failed: %v", transferReply.String())
 	}
 	return nil
 }
 
 func retrieveHelper(
-	conn net.Conn,
-	path string,
+	dataConn net.Conn,
+	localPath string,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
+) (transferErr error) {
+	if err := validateClientTransferSettings(fileType, fileMode, fileStructure); err != nil {
+		return err
+	}
+	localFile, err := os.Create(localPath)
+	if err != nil {
+		return fmt.Errorf("creating local file: %w", err)
+	}
+	defer func() {
+		if closeErr := localFile.Close(); closeErr != nil {
+			transferErr = errors.Join(transferErr, fmt.Errorf("closing local file: %w", closeErr))
+		}
+	}()
+
+	inputBuffer := make([]byte, 32*1024)
+	decodedBuffer := make([]byte, 0, 2*len(inputBuffer)+2)
+	hasPendingCarriageReturn := false
+	isRecordStructure := fileStructure == pi.RECORD
+	var recordDecoder common.RecordDecoder
+	reachedRecordEOF := false
+
+	for {
+		if err := dataConn.SetReadDeadline(time.Now().Add(30 * time.Second)); err != nil {
+			return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, err)
+		}
+		bytesRead, dataReadErr := dataConn.Read(inputBuffer)
+		wireChunk := inputBuffer[:bytesRead]
+		localChunk := wireChunk
+		if fileType == pi.ASCII {
+			decodedBuffer = decodedBuffer[:0]
+			for byteIndex, wireByte := range wireChunk {
+				if isRecordStructure {
+					isPayloadByte, recordMarker, decodeErr := recordDecoder.DecodeByte(wireByte)
+					if decodeErr != nil {
+						return fmt.Errorf("decoding record data: %w", decodeErr)
+					}
+					if !isPayloadByte {
+						if recordMarker&common.RecordEOR != 0 {
+							decodedBuffer = append(decodedBuffer, '\n')
+						}
+						if recordMarker&common.RecordEOF != 0 {
+							if byteIndex != len(wireChunk)-1 {
+								return common.ErrInvalidRecord
+							}
+							reachedRecordEOF = true
+							break
+						}
+						continue
+					}
+					switch wireByte {
+					case '\r':
+						decodedBuffer = append(decodedBuffer, '\\', 'r')
+					case '\n':
+						decodedBuffer = append(decodedBuffer, '\\', 'n')
+					case '\\':
+						decodedBuffer = append(decodedBuffer, '\\', '\\')
+					default:
+						decodedBuffer = append(decodedBuffer, wireByte)
+					}
+					continue
+				}
+
+				if hasPendingCarriageReturn {
+					hasPendingCarriageReturn = false
+					switch wireByte {
+					case '\n':
+						decodedBuffer = append(decodedBuffer, '\n')
+						continue
+					case 0:
+						decodedBuffer = append(decodedBuffer, '\r')
+						continue
+					default:
+						decodedBuffer = append(decodedBuffer, '\r')
+					}
+				}
+				if wireByte == '\r' {
+					hasPendingCarriageReturn = true
+				} else {
+					decodedBuffer = append(decodedBuffer, wireByte)
+				}
+			}
+			if dataReadErr == io.EOF && !isRecordStructure && hasPendingCarriageReturn {
+				decodedBuffer = append(decodedBuffer, '\r')
+				hasPendingCarriageReturn = false
+			}
+			localChunk = decodedBuffer
+		}
+
+		if len(localChunk) > 0 {
+			bytesWritten, localWriteErr := localFile.Write(localChunk)
+			if localWriteErr != nil {
+				return fmt.Errorf("writing local file: %w", localWriteErr)
+			}
+			if bytesWritten != len(localChunk) {
+				return fmt.Errorf("writing local file: %w", io.ErrShortWrite)
+			}
+		}
+		if reachedRecordEOF {
+			break
+		}
+		if dataReadErr == io.EOF {
+			if isRecordStructure {
+				return fmt.Errorf("reading record data: %w", io.ErrUnexpectedEOF)
+			}
+			break
+		}
+		if dataReadErr != nil {
+			return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, dataReadErr)
+		}
+	}
 	return nil
 }
 
 func storeHelper(
-	conn net.Conn,
-	path string,
+	dataConn net.Conn,
+	localPath string,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
-) error {
-	// common.NotImplementedError()
+) (transferErr error) {
+	if err := validateClientTransferSettings(fileType, fileMode, fileStructure); err != nil {
+		return err
+	}
+	localFile, err := os.Open(localPath)
+	if err != nil {
+		return fmt.Errorf("opening local file: %w", err)
+	}
+	defer func() {
+		if closeErr := localFile.Close(); closeErr != nil {
+			transferErr = errors.Join(transferErr, fmt.Errorf("closing local file: %w", closeErr))
+		}
+	}()
+	fileInfo, err := localFile.Stat()
+	if err != nil {
+		return fmt.Errorf("reading local file information: %w", err)
+	}
+	if fileInfo.IsDir() {
+		return fmt.Errorf("opening local file: %w", errors.ErrUnsupported)
+	}
+
+	writeAllToDataConn := func(wireData []byte) error {
+		for len(wireData) > 0 {
+			if err := dataConn.SetWriteDeadline(time.Now().Add(30 * time.Second)); err != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, err)
+			}
+			bytesWritten, writeErr := dataConn.Write(wireData)
+			if writeErr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, writeErr)
+			}
+			if bytesWritten == 0 {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, io.ErrShortWrite)
+			}
+			wireData = wireData[bytesWritten:]
+		}
+		return nil
+	}
+
+	sourceBuffer := make([]byte, 32*1024)
+	wireBuffer := make([]byte, 0, 2*len(sourceBuffer)+4)
+	isRecordStructure := fileStructure == pi.RECORD
+	currentRecordHasData := false
+	hasPendingEndOfRecord := false
+	pendingRecordHasData := false
+	hasPendingEscape := false
+
+	for {
+		bytesRead, localReadErr := localFile.Read(sourceBuffer)
+		sourceChunk := sourceBuffer[:bytesRead]
+		wireChunk := sourceChunk
+		if fileType == pi.ASCII {
+			wireBuffer = wireBuffer[:0]
+			for _, sourceByte := range sourceChunk {
+				if isRecordStructure {
+					if hasPendingEscape {
+						hasPendingEscape = false
+						switch sourceByte {
+						case 'r':
+							sourceByte = '\r'
+						case 'n':
+							sourceByte = '\n'
+						case '\\':
+						default:
+							return fmt.Errorf("encoding record data: %w", common.ErrInvalidRecord)
+						}
+						if hasPendingEndOfRecord {
+							wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR)
+							hasPendingEndOfRecord = false
+						}
+						currentRecordHasData = true
+						wireBuffer = common.AppendRecordByte(wireBuffer, sourceByte)
+						continue
+					}
+					if sourceByte == '\\' {
+						hasPendingEscape = true
+						continue
+					}
+					if hasPendingEndOfRecord {
+						wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR)
+						hasPendingEndOfRecord = false
+					}
+					if sourceByte == '\n' {
+						hasPendingEndOfRecord = true
+						pendingRecordHasData = currentRecordHasData
+						currentRecordHasData = false
+						continue
+					}
+					currentRecordHasData = true
+					wireBuffer = common.AppendRecordByte(wireBuffer, sourceByte)
+					continue
+				}
+				switch sourceByte {
+				case '\r':
+					wireBuffer = append(wireBuffer, '\r', 0)
+				case '\n':
+					wireBuffer = append(wireBuffer, '\r', '\n')
+				default:
+					wireBuffer = append(wireBuffer, sourceByte)
+				}
+			}
+			if localReadErr == io.EOF && isRecordStructure {
+				if hasPendingEscape {
+					return fmt.Errorf("encoding record data: %w", common.ErrInvalidRecord)
+				}
+				switch {
+				case hasPendingEndOfRecord && pendingRecordHasData:
+					wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR)
+					wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOF)
+				case hasPendingEndOfRecord:
+					wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR|common.RecordEOF)
+				case currentRecordHasData:
+					wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR|common.RecordEOF)
+				default:
+					wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOF)
+				}
+			}
+			wireChunk = wireBuffer
+		}
+
+		if len(wireChunk) > 0 {
+			if err := writeAllToDataConn(wireChunk); err != nil {
+				return err
+			}
+		}
+		if localReadErr == io.EOF {
+			break
+		}
+		if localReadErr != nil {
+			return fmt.Errorf("reading local file: %w", localReadErr)
+		}
+	}
+	return nil
+}
+
+func validateClientTransferSettings(fileType pi.TypeCode, fileMode pi.ModeCode, fileStructure pi.StructureCode) error {
+	if fileMode != pi.STREAM ||
+		(fileType != pi.ASCII && fileType != pi.IMAGE) ||
+		(fileStructure != pi.FILE && (fileStructure != pi.RECORD || fileType != pi.ASCII)) {
+		return fmt.Errorf("unsupported FTP transfer settings: %w", errors.ErrUnsupported)
+	}
 	return nil
 }

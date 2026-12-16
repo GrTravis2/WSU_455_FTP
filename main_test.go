@@ -154,6 +154,8 @@ func loginCLIPeer(t *testing.T, conn net.Conn, reader *bufio.Reader) bool {
 		exchangeCLICommand(t, conn, reader, "PASS password", constants.UserLoggedInReply)
 }
 
+// TODO(active-ftp): Extend CLI command tests for PORT, RETR, and STOR once they are exposed.
+// Cover help text, malformed PORT arguments, server rejection, dispatch, and transfer failure output.
 func TestClientCommands(t *testing.T) {
 	args := startCLIPeer(t, func(conn net.Conn) {
 		reader := bufio.NewReader(conn)

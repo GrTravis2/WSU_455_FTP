@@ -409,7 +409,8 @@ func (session *controlSession) PortHandler(args *pi.PortArgs) (pi.FTPReply, erro
 	if tcpAddr.IP.String() != args.Ip.String() {
 		return constants.InvalidArgumentsReply, nil
 	}
-	// TODO: Reject privileged destination ports to reduce FTP bounce risk.
+	// TODO(active-ftp): Reject privileged destination ports and verify rejected PORT leaves prior data state intact.
+	// Tests: same-peer success; foreign IP and ports below 1024 rejected; accepted PORT replaces PASV listener.
 
 	// Switching to active mode makes any existing passive listener unnecessary.
 	if session.dataConnListener != nil {
@@ -459,6 +460,8 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
+	// TODO(active-ftp): Dial acceptedEndpoint for active mode, retaining the existing PASV accept path.
+	// Tests: active RETR, missing/unreachable endpoint returns 425, one-shot endpoint, passive regression.
 	if reply := session.fileAccessReply(false); reply.Code != 0 {
 		if session.dataConnListener != nil {
 			session.dataConnListener.Close()
@@ -509,6 +512,8 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
+	// TODO(active-ftp): Dial acceptedEndpoint for active mode, retaining the existing PASV accept path.
+	// Tests: active STOR, missing/unreachable endpoint returns 425, one-shot endpoint, passive regression.
 	if reply := session.fileAccessReply(true); reply.Code != 0 {
 		if session.dataConnListener != nil {
 			session.dataConnListener.Close()
@@ -665,121 +670,122 @@ func (session *controlSession) dataSessionHandler(
 }
 
 func retrieveHelper(
-	conn net.Conn,
-	file *os.File,
+	dataConn net.Conn,
+	sourceFile *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	info, err := file.Stat()
+	fileInfo, err := sourceFile.Stat()
 	// without file info the helper can't continue
 	if err != nil {
 		return constants.ErrDataServerIssue
 	}
 	// a directory is not a retrievable file
-	if info.IsDir() {
+	if fileInfo.IsDir() {
 		return constants.ErrFileNotFound
 	}
 
-	buf := make([]byte, 32*1024) // holds each chunk read from the file
-	out := make([]byte, 0, 2*len(buf)+2)
-	pendingCR := false // a CR is held until the next byte resolves it (ASCII only)
+	sourceBuffer := make([]byte, 32*1024)
+	wireBuffer := make([]byte, 0, 2*len(sourceBuffer)+2)
+	hasPendingCarriageReturn := false
 	// Record files use local lines; \r, \n, and \\ escape payload bytes.
-	record := fileStructure == pi.RECORD
-	escaped, pendingEOR := false, false
+	isRecordStructure := fileStructure == pi.RECORD
+	hasPendingEscape, hasPendingEndOfRecord := false, false
 	recordMarker := common.RecordEOF
 
 	for {
 		// Read can return data AND an error together, so handle the bytes first
-		n, readErr := file.Read(buf)
-		chunk := buf[:n]
+		bytesRead, sourceReadErr := sourceFile.Read(sourceBuffer)
+		sourceChunk := sourceBuffer[:bytesRead]
+		wireChunk := sourceChunk
 
 		if fileType == pi.ASCII {
-			out = out[:0] // reuse the output buffer, starting empty
-			for _, b := range chunk {
-				if record {
+			wireBuffer = wireBuffer[:0]
+			for _, localByte := range sourceChunk {
+				if isRecordStructure {
 					recordMarker = common.RecordEOR | common.RecordEOF
-					if pendingEOR {
-						out = append(out, common.RecordEscape, common.RecordEOR)
-						pendingEOR = false
+					if hasPendingEndOfRecord {
+						wireBuffer = append(wireBuffer, common.RecordEscape, common.RecordEOR)
+						hasPendingEndOfRecord = false
 					}
 				}
 				// Resolve a CR as either a line ending or a payload byte.
-				if pendingCR {
-					pendingCR = false
-					if b == '\n' {
-						if record {
-							pendingEOR = true
+				if hasPendingCarriageReturn {
+					hasPendingCarriageReturn = false
+					if localByte == '\n' {
+						if isRecordStructure {
+							hasPendingEndOfRecord = true
 						} else {
-							out = append(out, '\r', '\n')
+							wireBuffer = append(wireBuffer, '\r', '\n')
 						}
 						continue
 					}
-					out = append(out, '\r')
-					if !record {
-						out = append(out, 0)
+					wireBuffer = append(wireBuffer, '\r')
+					if !isRecordStructure {
+						wireBuffer = append(wireBuffer, 0)
 					}
 				}
-				if record {
-					if escaped {
-						escaped = false
-						switch b {
+				if isRecordStructure {
+					if hasPendingEscape {
+						hasPendingEscape = false
+						switch localByte {
 						case 'r':
-							b = '\r'
+							localByte = '\r'
 						case 'n':
-							b = '\n'
+							localByte = '\n'
 						case '\\':
 						default:
 							return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, common.ErrInvalidRecord)
 						}
-						out = common.AppendRecordByte(out, b)
+						wireBuffer = common.AppendRecordByte(wireBuffer, localByte)
 						continue
 					}
-					if b == '\\' {
-						escaped = true
+					if localByte == '\\' {
+						hasPendingEscape = true
 						continue
 					}
 				}
-				switch b {
+				switch localByte {
 				case '\r':
-					pendingCR = true
+					hasPendingCarriageReturn = true
 				case '\n':
-					if record {
-						pendingEOR = true
+					if isRecordStructure {
+						hasPendingEndOfRecord = true
 					} else {
-						out = append(out, '\r', '\n')
+						wireBuffer = append(wireBuffer, '\r', '\n')
 					}
 				default:
-					if record {
-						out = common.AppendRecordByte(out, b)
+					if isRecordStructure {
+						wireBuffer = common.AppendRecordByte(wireBuffer, localByte)
 					} else {
-						out = append(out, b)
+						wireBuffer = append(wireBuffer, localByte)
 					}
 				}
 			}
-			if readErr == io.EOF && record {
-				if escaped {
+			if sourceReadErr == io.EOF && isRecordStructure {
+				if hasPendingEscape {
 					return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, io.ErrUnexpectedEOF)
 				}
-				if pendingCR {
-					out = common.AppendRecordByte(out, '\r')
+				if hasPendingCarriageReturn {
+					wireBuffer = common.AppendRecordByte(wireBuffer, '\r')
 				}
-				out = append(out, common.RecordEscape, recordMarker)
-			} else if readErr == io.EOF && pendingCR {
-				out = append(out, '\r', 0)
-				pendingCR = false
+				wireBuffer = append(wireBuffer, common.RecordEscape, recordMarker)
+			} else if sourceReadErr == io.EOF && hasPendingCarriageReturn {
+				wireBuffer = append(wireBuffer, '\r', 0)
+				hasPendingCarriageReturn = false
 			}
-			chunk = out // send the converted bytes instead of the raw ones
+			wireChunk = wireBuffer
 		}
 
-		if len(chunk) > 0 {
+		if len(wireChunk) > 0 {
 			// renew the write deadline before every write, so only a peer that
 			// stops reading times out, not a long transfer
-			if derr := conn.SetWriteDeadline(time.Now().Add(30 * time.Second)); derr != nil {
-				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, derr)
+			if deadlineErr := dataConn.SetWriteDeadline(time.Now().Add(30 * time.Second)); deadlineErr != nil {
+				return fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, deadlineErr)
 			}
 			// a write failure or timeout is a network problem
-			if n, writeErr := conn.Write(chunk); writeErr != nil || n != len(chunk) {
+			if bytesWritten, writeErr := dataConn.Write(wireChunk); writeErr != nil || bytesWritten != len(wireChunk) {
 				if writeErr == nil {
 					writeErr = io.ErrShortWrite
 				}
@@ -788,12 +794,12 @@ func retrieveHelper(
 		}
 
 		// io.EOF means the whole file was sent
-		if readErr == io.EOF {
+		if sourceReadErr == io.EOF {
 			break
 		}
 		// any other read error is a disk problem, not a network problem
-		if readErr != nil {
-			return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, readErr)
+		if sourceReadErr != nil {
+			return fmt.Errorf("%w: %w", constants.ErrDataServerIssue, sourceReadErr)
 		}
 	}
 
@@ -801,122 +807,122 @@ func retrieveHelper(
 }
 
 func storeHelper(
-	conn net.Conn,
-	file *os.File,
+	dataConn net.Conn,
+	destinationFile *os.File,
 	fileType pi.TypeCode,
 	fileMode pi.ModeCode,
 	fileStructure pi.StructureCode,
 ) error {
-	buf := make([]byte, 32*1024)       // holds each chunk read from the connection
-	out := make([]byte, 0, len(buf)+1) // holds the converted chunk (ASCII only)
-	pendingCR := false                 // true when the last byte seen was a CR that
-	// may be half of a CRLF pair (ASCII only)
+	inputBuffer := make([]byte, 32*1024)
+	decodedBuffer := make([]byte, 0, len(inputBuffer)+1)
+	hasPendingCarriageReturn := false
 	var transferErr error
-	var decoder common.RecordDecoder
-	record := fileStructure == pi.RECORD
-	recordEOF := false
+	var recordDecoder common.RecordDecoder
+	isRecordStructure := fileStructure == pi.RECORD
+	reachedRecordEOF := false
 
 	for {
 		// renew the read deadline before every read, so only an uploader
 		// that stops sending times out, not a long upload
-		if derr := conn.SetReadDeadline(time.Now().Add(30 * time.Second)); derr != nil && !errors.Is(derr, io.ErrClosedPipe) {
-			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, derr)
+		if deadlineErr := dataConn.SetReadDeadline(time.Now().Add(30 * time.Second)); deadlineErr != nil && !errors.Is(deadlineErr, io.ErrClosedPipe) {
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, deadlineErr)
 			break
 		}
 		// Read can return data AND an error in the same call, so the bytes
 		// are handled first and the error is checked after
-		n, readErr := conn.Read(buf)
-		chunk := buf[:n] // only the bytes actually read
+		bytesRead, dataReadErr := dataConn.Read(inputBuffer)
+		wireChunk := inputBuffer[:bytesRead]
+		destinationChunk := wireChunk
 
 		if fileType == pi.ASCII {
-			out = out[:0] // reuse the output buffer, starting empty
-			for _, b := range chunk {
-				if record {
-					data, marker, err := decoder.DecodeByte(b)
-					if err != nil {
-						transferErr = fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, err)
+			decodedBuffer = decodedBuffer[:0]
+			for _, wireByte := range wireChunk {
+				if isRecordStructure {
+					isPayloadByte, recordMarker, decodeErr := recordDecoder.DecodeByte(wireByte)
+					if decodeErr != nil {
+						transferErr = fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, decodeErr)
 						break
 					}
-					if !data {
-						if marker&common.RecordEOR != 0 {
-							out = append(out, '\n')
+					if !isPayloadByte {
+						if recordMarker&common.RecordEOR != 0 {
+							decodedBuffer = append(decodedBuffer, '\n')
 						}
-						if marker&common.RecordEOF != 0 {
-							recordEOF = true
+						if recordMarker&common.RecordEOF != 0 {
+							reachedRecordEOF = true
 							break
 						}
 						continue
 					}
-					switch b {
+					switch wireByte {
 					case '\r':
-						out = append(out, '\\', 'r')
+						decodedBuffer = append(decodedBuffer, '\\', 'r')
 					case '\n':
-						out = append(out, '\\', 'n')
+						decodedBuffer = append(decodedBuffer, '\\', 'n')
 					case '\\':
-						out = append(out, '\\', '\\')
+						decodedBuffer = append(decodedBuffer, '\\', '\\')
 					default:
-						out = append(out, b)
+						decodedBuffer = append(decodedBuffer, wireByte)
 					}
 					continue
 				}
 				// Resolve a CR that may pair with this byte as CRLF or CR NUL.
-				if pendingCR {
-					pendingCR = false
-					switch b {
+				if hasPendingCarriageReturn {
+					hasPendingCarriageReturn = false
+					switch wireByte {
 					case '\n':
-						out = append(out, '\n')
+						decodedBuffer = append(decodedBuffer, '\n')
 						continue
 					case 0:
-						out = append(out, '\r')
+						decodedBuffer = append(decodedBuffer, '\r')
 						continue
 					default:
-						out = append(out, '\r')
+						decodedBuffer = append(decodedBuffer, '\r')
 					}
 				}
 				// hold a CR back until the next byte shows what it belongs to
 				// (the next byte may be in the next chunk)
-				if b == '\r' {
-					pendingCR = true
+				if wireByte == '\r' {
+					hasPendingCarriageReturn = true
 					continue
 				}
-				out = append(out, b)
+				decodedBuffer = append(decodedBuffer, wireByte)
 			}
-			chunk = out // write the converted bytes instead of the raw ones
+			destinationChunk = decodedBuffer
 		}
 		if transferErr != nil {
 			break
 		}
 		// write whatever this pass produced; a write failure is a disk
 		// problem, not a network problem
-		if len(chunk) > 0 {
-			if _, writeErr := file.Write(chunk); writeErr != nil {
+		if len(destinationChunk) > 0 {
+			if _, writeErr := destinationFile.Write(destinationChunk); writeErr != nil {
 				transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
 				break
 			}
 		}
 
-		if recordEOF {
+		if reachedRecordEOF {
 			break
 		}
 		// io.EOF means the sender closed the connection: in stream mode
 		// that is how the end of the file is signalled, so the upload is done
-		if readErr == io.EOF {
-			if record {
+		if dataReadErr == io.EOF {
+			if isRecordStructure {
 				transferErr = fmt.Errorf("%w: %w", constants.ErrDataConnectionClosed, io.ErrUnexpectedEOF)
 			}
 			break
 		}
 		// any other read error (reset, timeout) is a network failure
-		if readErr != nil {
-			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, readErr)
+		if dataReadErr != nil {
+			transferErr = fmt.Errorf("%w, %w", constants.ErrDataConnectionClosed, dataReadErr)
 			break
 		}
 
 	}
 	// the stream ended while a CR was still being held back, so it was never
 	// followed by an LF; write it out instead of dropping it
-	if transferErr == nil && pendingCR {
-		if _, writeErr := file.Write([]byte{'\r'}); writeErr != nil {
+	if transferErr == nil && hasPendingCarriageReturn {
+		if _, writeErr := destinationFile.Write([]byte{'\r'}); writeErr != nil {
 			transferErr = fmt.Errorf("%w, %w", constants.ErrDataServerIssue, writeErr)
 		}
 	}
