@@ -1062,7 +1062,7 @@ func TestPortValidation(t *testing.T) {
 		// Same IP as the test client, with allowed port.
 		{"valid IPv4", "127.0.0.1", 50000, true},
 		// ports below 1024 are not allowed.
-		{"invalid IPv4", "256.0.0.1", 50000, false},
+		{"privilaged port", "127.0.0.1", 1023, false},
 		// not the client ip, so sever must not connect to it.
 		{"different host", "127.0.0.2", 50000, false},
 	}
@@ -1077,7 +1077,7 @@ func TestPortValidation(t *testing.T) {
 			// the expected is 200 (OK), or 501 (invalid) if rejected.
 			want := constants.CommandOkReply
 			if !tc.accepted {
-				want = constants.CommandOkReply
+				want = constants.InvalidArgumentsReply
 			}
 			if reply != want {
 				t.Fatalf("replied with %v, wanted %v", reply, want)
