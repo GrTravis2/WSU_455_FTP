@@ -561,22 +561,27 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 	case session.dataConnListener != nil:
 		listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+		stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+		defer stopListener()
 		if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-			return pi.FTPReply{}, fmt.Errorf("unable to set listener deadline: %v", err)
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+			return constants.DataConnectionFailToOpenReply, nil
 		}
 		dataConn, err = listenerWithDeadline.Accept()
 
 	default:
-		// return the 425 reply with a nil error
-		return constants.DataConnectionFailToOpenReply, constants.ErrDataConnectionNotEstablished
+		return constants.DataConnectionFailToOpenReply, nil
 	}
 	// if session.dataConnListener == nil {
 	// 	return constants.DataConnectionFailToOpenReply,
 	// 		constants.ErrDataConnectionNotEstablished
 	// }
 	if err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
