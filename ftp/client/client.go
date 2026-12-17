@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"time"
@@ -258,13 +257,13 @@ func fileOperationHelper(
 		return constants.ErrPathIsADirectory
 	}
 	// send command and catch responses
-	transferReply, err := client.sendCmd(transferCommand)
+	transferReply, err := client.sendCmd(cmd)
 	if err != nil {
 		return err
 	}
 	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code && reply.Code != constants.DataConnectionAlreadyOpenReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
+	if transferReply.Code != constants.FileStatusOkReply.Code && transferReply.Code != constants.DataConnectionAlreadyOpenReply.Code {
+		return fmt.Errorf("Retrieve initiation failed: %v", transferReply.String())
 	}
 	var file *os.File = nil
 	if cmd.Token == pi.STOR {
@@ -278,15 +277,15 @@ func fileOperationHelper(
 	defer file.Close()
 	dataErr := dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	dataConn.Close() // close connection to trigger server reply
-	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	transferReply, err = common.WaitForReply(client.openConn, &client.reader)
 	if dataErr != nil {
 		return dataErr
 	}
 	if err != nil {
 		return errors.Join(err, constants.ErrDataServerIssue)
 	}
-	if reply.Code != constants.FileTransferSuccessfulReply.Code {
-		return fmt.Errorf("File operation failed: %v", reply.String())
+	if transferReply.Code != constants.FileTransferSuccessfulReply.Code {
+		return fmt.Errorf("File operation failed: %v", transferReply.String())
 	}
 	return nil
 }
