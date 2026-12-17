@@ -472,7 +472,7 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 	var dataConn net.Conn
 	var err error
-
+	// switch case for active and passive port
 	switch {
 	case session.acceptedEndpoint.IsValid():
 		// active:
