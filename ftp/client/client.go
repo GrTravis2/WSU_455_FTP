@@ -132,8 +132,6 @@ func (client *clientSession) Close() error {
 	return client.openConn.Close()
 }
 
-// TODO(active-ftp): Bind an IPv4 listener and send PORT with its actual port; close it on rejection and session close.
-// Tests: port 0 advertises the allocated port; invalid IP, rejected reply, and listener cleanup.
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
 	common.NotImplementedError()
 	return nil
@@ -185,8 +183,6 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
-	// TODO(active-ftp): Use the SetPort listener when configured; otherwise preserve the PASV path.
-	// Tests: active callback, preliminary reply ordering, accept timeout, cleanup, and PASV fallback.
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -213,8 +209,6 @@ func (client *clientSession) Retrieve(path string) error {
 }
 
 func (client *clientSession) Store(path string) error {
-	// TODO(active-ftp): Use the SetPort listener when configured; otherwise preserve the PASV path.
-	// Tests: active callback, preliminary reply ordering, accept timeout, cleanup, and PASV fallback.
 	// establish connection to FTP server
 	// start with sending username and checking reply
 	reply, err := client.sendCmd(pi.MakePASVCmd())
@@ -247,7 +241,6 @@ func fileOperationHelper(
 	transferCommand pi.FTPCommand,
 	transferHandler func(net.Conn, string, pi.TypeCode, pi.ModeCode, pi.StructureCode) error,
 ) error {
-	// TODO(active-ftp): Accept data connections from a configured active listener.
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
 	defer dataConn.Close()

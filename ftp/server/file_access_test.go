@@ -117,8 +117,6 @@ func TestFileAccess(t *testing.T) {
 	}
 }
 
-// TODO(active-ftp): Exercise active RETR/STOR through a TCP callback listener.
-// Verify payload bytes, one-shot endpoint cleanup, missing PORT, and a refused callback returning 425.
 func TestFileAccessPermissions(t *testing.T) {
 	for _, tc := range []struct {
 		name             string

@@ -409,8 +409,6 @@ func (session *controlSession) PortHandler(args *pi.PortArgs) (pi.FTPReply, erro
 	if tcpAddr.IP.String() != args.Ip.String() {
 		return constants.InvalidArgumentsReply, nil
 	}
-	// TODO(active-ftp): Reject privileged destination ports and verify rejected PORT leaves prior data state intact.
-	// Tests: same-peer success; foreign IP and ports below 1024 rejected; accepted PORT replaces PASV listener.
 
 	// Switching to active mode makes any existing passive listener unnecessary.
 	if session.dataConnListener != nil {
@@ -460,8 +458,6 @@ func (session *controlSession) StructureHandler(args *pi.StructureArgs) (pi.FTPR
 
 // handle Retrieve command
 func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, error) {
-	// TODO(active-ftp): Dial acceptedEndpoint for active mode, retaining the existing PASV accept path.
-	// Tests: active RETR, missing/unreachable endpoint returns 425, one-shot endpoint, passive regression.
 	if reply := session.fileAccessReply(false); reply.Code != 0 {
 		if session.dataConnListener != nil {
 			session.dataConnListener.Close()
@@ -512,8 +508,6 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 
 // handle Store command
 func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, error) {
-	// TODO(active-ftp): Dial acceptedEndpoint for active mode, retaining the existing PASV accept path.
-	// Tests: active STOR, missing/unreachable endpoint returns 425, one-shot endpoint, passive regression.
 	if reply := session.fileAccessReply(true); reply.Code != 0 {
 		if session.dataConnListener != nil {
 			session.dataConnListener.Close()
