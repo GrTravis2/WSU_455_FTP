@@ -5,6 +5,7 @@ package server
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -19,13 +20,13 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+	"wsu455ftp/ftp/common"
 	"wsu455ftp/ftp/constants"
 	pi "wsu455ftp/ftp/protocolInterpreter"
 )
 
 const ServerIP string = "127.0.0.1"
 const ServerPort string = "5678"
-const ARTIFACT_DIR string = "../../test_artifacts/" // rel path is from this file dir
 
 // start a control session and check cleanup when it ends
 func startControlSession(t *testing.T, session controlSession) func() {
@@ -228,6 +229,8 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		reply    string
 		caseName string
 	}{
+		{"RETR report.txt", constants.DataConnectionFailToOpenReply.String(), "RETR before PASV"},
+		{"STOR report.txt", constants.DataConnectionFailToOpenReply.String(), "STOR before PASV"},
 		{"UNKNOWN", "500 Syntax error, command unrecognized\r\n", "unknown cmd"},
 		{"TYPE X", "501 Syntax error in parameters or arguments\r\n", "basic type"},
 		{"MODE X", "501 Syntax error in parameters or arguments\r\n", "basic mode"},
@@ -290,6 +293,66 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		t.Fatalf("expected EOF after QUIT, found byte %q and error %v", b, err)
 	}
 	wait()
+}
+
+func TestTransferCancellation(t *testing.T) {
+	for _, phase := range []string{"accept RETR", "accept STOR", "upload", "download"} {
+		t.Run(phase, func(t *testing.T) {
+			dir := t.TempDir()
+			if phase == "download" {
+				if err := os.WriteFile(filepath.Join(dir, "file"), MakePayload(8*1024*1024), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			listener, err := net.Listen("tcp4", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			control, client := net.Pipe()
+			defer client.Close()
+			client.SetDeadline(time.Now().Add(3 * time.Second))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			session := makeDefaultControlSession(control)
+			session.ctx, session.dataConnListener = ctx, listener
+			session.MockDB[constants.DEFAULT_USER] = userAccount{constants.DEFAULT_PASS, dir, true, true}
+			wait := startControlSession(t, session)
+			reader := bufio.NewReader(client)
+			readControlReply(t, reader, constants.ServiceReadyReply.String(), phase)
+			if _, err := io.WriteString(client, "USER user\r\nPASS password\r\n"); err != nil {
+				t.Fatal(err)
+			}
+			readControlReply(t, reader, constants.UsernameOkReply.String(), phase)
+			readControlReply(t, reader, constants.UserLoggedInReply.String(), phase)
+			if !strings.HasPrefix(phase, "accept") {
+				data, err := net.DialTimeout("tcp4", listener.Addr().String(), time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer data.Close()
+				if err := data.(*net.TCPConn).SetReadBuffer(1024); err != nil {
+					t.Fatal(err)
+				}
+			}
+			command := "RETR file\r\n"
+			if phase == "upload" || phase == "accept STOR" {
+				command = "STOR file\r\n"
+			}
+			if _, err := io.WriteString(client, command); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(phase, "accept") {
+				readControlReply(t, reader, constants.FileStatusOkReply.String(), phase)
+			}
+			cancel()
+			control.Close()
+			wait()
+			if err := listener.Close(); !errors.Is(err, net.ErrClosed) {
+				t.Fatalf("passive listener remained open: %v", err)
+			}
+		})
+	}
 }
 
 func TestControlSessionHandlers(t *testing.T) {
@@ -492,7 +555,7 @@ func RunRetrieveHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := retrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.RetrieveHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -644,7 +707,7 @@ func RunStoreHelper(
 		endChannel <- copyResult{n, readError}
 		close(endChannel)
 	}()
-	helpErr := storeHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
+	helpErr := common.StoreHelper(serverSideDataConn, file, fileType, pi.STREAM, fileStructure)
 	serverSideDataConn.Close()
 	result := <-endChannel
 	return result.bytesCopied, errors.Join(result.err, helpErr)
@@ -743,7 +806,7 @@ func TestRetrieveHelper(t *testing.T) {
 		// Open file and compute size and hash to check
 		// against helper later
 		expected := sha256.New()
-		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		path := filepath.Join(constants.ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
 			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
@@ -797,7 +860,7 @@ func TestStoreHelper(t *testing.T) {
 		// Open file and compute size and hash to check
 		// against helper later
 		expected := sha256.New()
-		path := filepath.Join(ARTIFACT_DIR, tc.inputPath)
+		path := filepath.Join(constants.ARTIFACT_DIR, tc.inputPath)
 		srcFile, err := os.Open(path)
 		if err != nil {
 			t.Fatalf("%s case: Failed to open file: %v", tc.caseName, err)
@@ -972,7 +1035,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		_, err := io.WriteString(peer, "one\xff\x03")
 		done <- err
 	}()
-	if err := storeHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
+	if err := common.StoreHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataServerIssue) {
 		t.Fatalf("closed destination: %v", err)
 	}
 	if err := <-done; err != nil {
@@ -984,7 +1047,7 @@ func TestRecordTransferIOErrors(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer file.Close()
-	if err := retrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
+	if err := common.RetrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
 		t.Fatalf("closed receiver: %v", err)
 	}
 }

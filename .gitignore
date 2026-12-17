@@ -36,3 +36,9 @@ go.work.sum
 .vs/
 # .idea/
 # .vscode/
+
+# server logs
+**/logs/*
+
+# default timing script output
+transfer_times.csv
