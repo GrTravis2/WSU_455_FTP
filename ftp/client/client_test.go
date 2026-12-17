@@ -611,6 +611,37 @@ func TestActiveNoCallbackConnection(t *testing.T) {
 	}
 }
 
+// checks to make sure that each port is good for one transfer
 func TestRepeatTransfer(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	// creating a local file
+	want := []byte("Some test text")
+	err := os.WriteFile("repeatTest.txt", want, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// asking for active mode then uploading file
+	err = client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Store("repeatTest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// first transfer should have already been used by active listener
+	if client.activeListener != nil {
+		t.Fatal("Listener should be used up after one transfer")
+	}
+
+	// no set port this time so it should go through passive mode.
+	err = client.Store("repeatTest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
 
 }
