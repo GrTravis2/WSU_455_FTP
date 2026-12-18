@@ -28,6 +28,7 @@ import (
 type controlSession struct {
 	controlConn      net.Conn
 	dataConnListener net.Listener
+	acceptedEndpoint netip.AddrPort
 	Path             string
 	Type             pi.TypeCode
 	Mode             pi.ModeCode
@@ -477,7 +478,32 @@ func (session *controlSession) QuitHandler() (pi.FTPReply, error) {
 
 // handle PORT command
 func (session *controlSession) PortHandler(args *pi.PortArgs) (pi.FTPReply, error) {
-	return pi.FTPReply{}, nil
+	// Read the control peer so PORT cannot direct the server to another host.
+	remoteAddr := session.controlConn.RemoteAddr()
+	tcpAddr, ok := remoteAddr.(*net.TCPAddr)
+	if !ok {
+		return pi.FTPReply{}, fmt.Errorf("control connection has a non-TCP remote address: %v", remoteAddr)
+	}
+	// Only allow the client to request a data connection back to its own IP.
+	if tcpAddr.IP.String() != args.Ip.String() {
+		return constants.InvalidArgumentsReply, nil
+	}
+
+	if args.Port < 1024 {
+		return constants.InvalidArgumentsReply, nil
+	}
+
+	// Switching to active mode makes any existing passive listener unnecessary.
+	if session.dataConnListener != nil {
+		if err := session.dataConnListener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			return pi.FTPReply{}, fmt.Errorf("closing passive data listener: %w", err)
+		}
+		session.dataConnListener = nil
+	}
+	// Save the target for RETR/STOR; the actual dial happens when a transfer starts.
+	session.acceptedEndpoint = netip.AddrPortFrom(args.Ip, args.Port)
+	// Acknowledge PORT now; this command only records the future data endpoint.
+	return constants.CommandOkReply, nil
 }
 
 // handle Type command
@@ -522,21 +548,41 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 		}
 		return reply, nil
 	}
-	if session.dataConnListener == nil {
+
+	var dataConn net.Conn
+	var err error
+	// switch case for active and passive port
+	switch {
+	case session.acceptedEndpoint.IsValid():
+		// active uses the saved address once, then clears it so each port is single use
+		endpoint := session.acceptedEndpoint
+		session.acceptedEndpoint = netip.AddrPort{}
+		addr := net.JoinHostPort(endpoint.Addr().String(), fmt.Sprintf("%d", endpoint.Port()))
+		dataConn, err = net.DialTimeout("tcp4", addr, 5*time.Second)
+
+	case session.dataConnListener != nil:
+		listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+		stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+		defer stopListener()
+		if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+			return constants.DataConnectionFailToOpenReply, nil
+		}
+		dataConn, err = listenerWithDeadline.Accept()
+
+	default:
 		return constants.DataConnectionFailToOpenReply, nil
 	}
-	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
-	stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
-	defer stopListener()
-	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
-		return constants.DataConnectionFailToOpenReply, nil
-	}
-	dataConn, err := listenerWithDeadline.Accept()
+	// if session.dataConnListener == nil {
+	// 	return constants.DataConnectionFailToOpenReply,
+	// 		constants.ErrDataConnectionNotEstablished
+	// }
 	if err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
@@ -554,8 +600,10 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
-	session.dataConnListener.Close()
-	session.dataConnListener = nil
+	if session.dataConnListener != nil {
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+	}
 	// block until a job status returns
 	jobStatus := <-session.dataChan
 	// failure to start data connection
@@ -577,21 +625,36 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		}
 		return reply, nil
 	}
-	if session.dataConnListener == nil {
+	var dataConn net.Conn
+	var err error
+	// switch case for active and passive port
+	switch {
+	case session.acceptedEndpoint.IsValid():
+		// active uses the saved address once, then clears it so each port is single use
+		endpoint := session.acceptedEndpoint
+		session.acceptedEndpoint = netip.AddrPort{}
+		addr := net.JoinHostPort(endpoint.Addr().String(), fmt.Sprintf("%d", endpoint.Port()))
+		dataConn, err = net.DialTimeout("tcp4", addr, 5*time.Second)
+
+	case session.dataConnListener != nil:
+		listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+		stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+		defer stopListener()
+		if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+			return constants.DataConnectionFailToOpenReply, nil
+		}
+		dataConn, err = listenerWithDeadline.Accept()
+
+	default:
 		return constants.DataConnectionFailToOpenReply, nil
 	}
-	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
-	stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
-	defer stopListener()
-	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
-		return constants.DataConnectionFailToOpenReply, nil
-	}
-	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done
@@ -609,8 +672,10 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 	)
 	// remove reference to dataListener, data session must close and new PASV
 	// command must be recv'd to create new data session
-	session.dataConnListener.Close()
-	session.dataConnListener = nil
+	if session.dataConnListener != nil {
+		session.dataConnListener.Close()
+		session.dataConnListener = nil
+	}
 	// block until a job status returns
 	jobStatus := <-session.dataChan
 	// failure to start data connection
@@ -630,6 +695,8 @@ func (session *controlSession) NOOPHandler() (pi.FTPReply, error) {
 
 // handle PASV command
 func (session *controlSession) PASVHandler() (pi.FTPReply, error) {
+	// PASV replaces any address saved by an earlier PORT
+	session.acceptedEndpoint = netip.AddrPort{}
 	// create new TCP connection on eph ports
 	// NOTE: 0 port lets OS choose a free one
 	if session.dataConnListener == nil {

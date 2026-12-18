@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
 	"time"
 	"unicode"
 
@@ -19,15 +21,16 @@ import (
 )
 
 type clientSession struct {
-	username   string
-	password   string
-	serverIp   string
-	serverPort string
-	openConn   net.Conn
-	reader     bufio.Reader
-	Type       pi.TypeCode
-	Mode       pi.ModeCode
-	Structure  pi.StructureCode
+	username       string
+	password       string
+	serverIp       string
+	serverPort     string
+	openConn       net.Conn
+	activeListener net.Listener
+	reader         bufio.Reader
+	Type           pi.TypeCode
+	Mode           pi.ModeCode
+	Structure      pi.StructureCode
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
@@ -53,6 +56,7 @@ func NewSessionContext(ctx context.Context, user string, pass string, ipV4 strin
 		ipV4,
 		port,
 		conn,
+		nil,
 		*bufio.NewReader(conn),
 		pi.ASCII,
 		pi.STREAM,
@@ -117,6 +121,12 @@ func (client *clientSession) login() error {
 
 func (client *clientSession) Quit() error {
 	defer client.openConn.Close()
+	defer func() {
+		if client.activeListener != nil {
+			client.activeListener.Close()
+			client.activeListener = nil
+		}
+	}()
 	reply, err := client.sendCmd(pi.MakeQuitCmd())
 	if err != nil {
 		return err
@@ -128,11 +138,54 @@ func (client *clientSession) Quit() error {
 }
 
 func (client *clientSession) Close() error {
+	if client.activeListener != nil {
+		client.activeListener.Close()
+		client.activeListener = nil
+	}
 	return client.openConn.Close()
 }
 
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
-	common.NotImplementedError()
+	// Port only carries ipV4 and MakePortCmd will panic on a bad address
+	// we will check those first with this.
+	addr, err := netip.ParseAddr(ipV4)
+	if err != nil || !addr.Is4() {
+		return fmt.Errorf("Invalid IPv4 address: %q", ipV4)
+	}
+
+	// a new port replaces any listener from an earlier SetPort
+	if client.activeListener != nil {
+		client.activeListener.Close()
+		client.activeListener = nil
+	}
+
+	// listens for the servers callback
+	listener, err := net.Listen("tcp4", net.JoinHostPort(ipV4, strconv.Itoa(int(port))))
+	if err != nil {
+		return fmt.Errorf("unable to listen for the following data connection: %w", err)
+	}
+
+	// show the port we actually got, since the server rejects port 0
+	realPort := uint16(listener.Addr().(*net.TCPAddr).Port)
+
+	reply, err := client.sendCmd(pi.MakePortCmd(ipV4, realPort))
+	if err != nil {
+		listener.Close()
+		return err
+	}
+
+	// if the server refuses nothing will connect to the listener
+	if reply.Code >= 400 && reply.Code < 600 {
+		listener.Close()
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		listener.Close()
+		return fmt.Errorf("Unexpected server reply: %s", reply.String())
+	}
+
+	// accepted and will keep the listener until the next transfer uses it.
+	client.activeListener = listener
 	return nil
 }
 
@@ -182,8 +235,19 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
+
+	//active mode port is pending so skip PASV and let the helper accept the servers connection after the RETR reply
+	if client.activeListener != nil {
+		return fileOperationHelper(
+			client,
+			nil,
+			path,
+			pi.MakeRetrCmd(path),
+			common.StoreHelper,
+		)
+	}
 	// establish connection to FTP server
-	// start with sending username and checking reply
+	// requesting a passive data connection
 	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
@@ -209,8 +273,20 @@ func (client *clientSession) Retrieve(path string) error {
 }
 
 func (client *clientSession) Store(path string) error {
+
+	//active mode port is pending so skip PASV and let the helper accept the servers connection after the STOR reply
+	if client.activeListener != nil {
+		return fileOperationHelper(
+			client,
+			nil,
+			path,
+			pi.MakeStorCmd(path),
+			common.RetrieveHelper,
+		)
+	}
+
 	// establish connection to FTP server
-	// start with sending username and checking reply
+	// requesting a passive data connection
 	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
@@ -244,7 +320,12 @@ func fileOperationHelper(
 ) error {
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
-	defer dataConn.Close()
+	defer func() {
+		if dataConn != nil {
+			dataConn.Close()
+		}
+	}()
+
 	info, err := os.Stat(path)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
@@ -252,19 +333,47 @@ func fileOperationHelper(
 		}
 		// must be a retrieve command
 	}
+
 	// we don't support STOR/RETR on a directory, return early
-	if !errors.Is(err, os.ErrNotExist) && info.IsDir() {
+	if err == nil && info.IsDir() {
 		return constants.ErrPathIsADirectory
 	}
+
+	// active listener only after the local checks pass, clearing here also makes each port a single use.
+	listener := client.activeListener
+	client.activeListener = nil
+	defer func() {
+		if listener != nil {
+			listener.Close()
+		}
+	}()
+
 	// send command and catch responses
-	reply, err := client.sendCmd(cmd)
+	transferReply, err := client.sendCmd(cmd)
 	if err != nil {
 		return err
 	}
 	// check if data transfer started
-	if reply.Code != constants.FileStatusOkReply.Code && reply.Code != constants.DataConnectionAlreadyOpenReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", reply.String())
+	if transferReply.Code != constants.FileStatusOkReply.Code && transferReply.Code != constants.DataConnectionAlreadyOpenReply.Code {
+		return fmt.Errorf("transfer initiation failed: %v", transferReply.String())
 	}
+
+	//server connects back after receiving the command so the accept has to come after the reply check
+	if listener != nil {
+		tcpListener, ok := listener.(*net.TCPListener)
+		if !ok {
+			return errors.New("Active listener is not a TCP listener")
+		}
+		if err := tcpListener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return fmt.Errorf("Unable to set listener deadline: %w", err)
+		}
+		dataConn, err = tcpListener.Accept()
+		if err != nil {
+			return fmt.Errorf("Server did not connect to the active listener: %w", err)
+		}
+		listener.Close()
+	}
+
 	var file *os.File = nil
 	if cmd.Token == pi.STOR {
 		file, err = os.OpenFile(path, os.O_RDONLY, 0o644)
@@ -277,15 +386,15 @@ func fileOperationHelper(
 	defer file.Close()
 	dataErr := dataHandlerFn(dataConn, file, client.Type, client.Mode, client.Structure)
 	dataConn.Close() // close connection to trigger server reply
-	reply, err = common.WaitForReply(client.openConn, &client.reader)
+	transferReply, err = common.WaitForReply(client.openConn, &client.reader)
 	if dataErr != nil {
 		return dataErr
 	}
 	if err != nil {
 		return errors.Join(err, constants.ErrDataServerIssue)
 	}
-	if reply.Code != constants.FileTransferSuccessfulReply.Code {
-		return fmt.Errorf("File operation failed: %v", reply.String())
+	if transferReply.Code != constants.FileTransferSuccessfulReply.Code {
+		return fmt.Errorf("File operation failed: %v", transferReply.String())
 	}
 	return nil
 }

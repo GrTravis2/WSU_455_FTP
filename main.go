@@ -26,6 +26,8 @@ const usage = `Usage: ftp <server|client> [options]
 Use ftp <server|client> --help for options.
 `
 
+// TODO(active-ftp): Expose PORT, RETR, and STOR in the interactive client after the client API supports them.
+// Tests: help lists commands; valid/malformed PORT; server rejection; RETR/STOR dispatch and transfer errors.
 const commandHelp = `Commands (case insensitive):
   TYPE <A [N|T|C]|E [N|T|C]|I|L byte-size>
   MODE <S|B|C>

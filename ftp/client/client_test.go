@@ -469,3 +469,179 @@ func TestClientRetrieve(t *testing.T) {
 		}
 	}
 }
+
+// Checking to see that a file stored on the server can be downloaded
+func TestSuccessfulActiveSTOR(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	// creating a local file with known contents to upload for testing
+	want := []byte("Some known text")
+	err := os.WriteFile("active.txt", want, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// ask for active and then upload file
+	err = client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Store("active.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// reading back the servers copy and compare to what was sent.
+	got, err := os.ReadFile(filepath.Join(constants.DEFAULT_ROOT_DIR, "active.txt"))
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Errorf("server copy we got: %q, what we wanted: %q", got, want)
+	}
+}
+
+// Checking to see that a file stored on the server can be downloaded
+// again using active mode
+func TestSuccessfulActiveRETR(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	// creating a local file with known contents to upload for testing
+	want := []byte("Some known text")
+	err := os.WriteFile("active.txt", want, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// setup for active mode to put a copy of the file on the server
+	err = client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Store("active.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// deleting the local copy so the retrieve can bring it back
+	err = os.Remove("active.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// asking for active mode again
+	err = client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// downloading the file from the server using active mode
+	err = client.Retrieve("active.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// reading back the local copy and compare to what was sent.
+	got, err := os.ReadFile("active.txt")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !bytes.Equal(got, want) {
+		t.Errorf("local copy we got: %q, what we wanted: %q", got, want)
+	}
+}
+
+func TestActivePORTRejected(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	err := client.SetPort("127.0.0.2", 0)
+	if err == nil {
+		t.Fatal("Expected PORT to be rejected")
+	}
+
+	if !errors.Is(err, ErrCommandRejected) {
+		t.Errorf("expected ErrCommandRejected, ended up with: %v", err)
+	}
+
+	if client.activeListener != nil {
+		t.Error("Listener should be closed after a rejected PORT")
+	}
+}
+
+// Checks to make sure a transfer fails cleanly when unable to connect with client
+// this also checks to make sure that the session is still usable after the fact.
+func TestActiveNoCallbackConnection(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	// asks for active mode for the server
+	err := client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// closes the listener so nothing is listening at the saved address
+	err = client.activeListener.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// creates a local file for test upload
+	want := []byte("Some test text")
+	err = os.WriteFile("testFile.txt", want, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// server can't connect back so the case is expected to fail.
+	err = client.Store("testFile.txt")
+	if err == nil {
+		t.Fatal("Expected store to fail with no callback")
+	}
+
+	// control connection should still be working after the fail
+	err = client.SetType(pi.ASCII, pi.NONPRINT, 0)
+	if err != nil {
+		t.Fatalf("connection unusable after failed transfer got: %v", err)
+	}
+}
+
+// checks to make sure that each port is good for one transfer
+func TestRepeatTransfer(t *testing.T) {
+	client := setupTest(t)
+	t.Cleanup(func() { client.Close() })
+
+	// creating a local file
+	want := []byte("Some test text")
+	err := os.WriteFile("repeatTest.txt", want, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// asking for active mode then uploading file
+	err = client.SetPort("127.0.0.1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Store("repeatTest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// first transfer should have already been used by active listener
+	if client.activeListener != nil {
+		t.Fatal("Listener should be used up after one transfer")
+	}
+
+	// no set port this time so it should go through passive mode.
+	err = client.Store("repeatTest.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+}

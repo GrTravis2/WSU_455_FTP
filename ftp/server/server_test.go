@@ -12,6 +12,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -273,7 +274,6 @@ func TestControlSessionErrorRecovery(t *testing.T) {
 		{"STRU P", "504 Command not implemented for that parameter\r\n", "STRU P"},
 		{"STRU", "501 Syntax error in parameters or arguments\r\n", "STRU"},
 		{"STRU F extra", "501 Syntax error in parameters or arguments\r\n", "STRU F extra"},
-		{"PORT 127,0,0,1,195,80", "502 Command not implemented\r\n", "not impl"},
 		{"RETR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
 		{"STOR report.txt", constants.NotLoggedInReply.String(), "access revoked after USER"},
 	}
@@ -1050,4 +1050,112 @@ func TestRecordTransferIOErrors(t *testing.T) {
 	if err := common.RetrieveHelper(conn, file, pi.ASCII, pi.STREAM, pi.RECORD); !errors.Is(err, constants.ErrDataConnectionClosed) {
 		t.Fatalf("closed receiver: %v", err)
 	}
+}
+
+// newPortSession returns a server session whose control connection
+// is real TCP, because PortHandler needs to read the clients IP address
+func newPortSession(t *testing.T) *controlSession {
+	// report failures at the callers line rather than inside the helper
+	t.Helper()
+
+	// opens a temp listener and lets the system pick a free port.
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// only needed to make this connection so we close it on return.
+	defer listener.Close()
+
+	// connect to the listener and this is playing the part of the FTP client
+	client, err := net.Dial("tcp4", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// close client after test finishes
+	t.Cleanup(func() {
+		client.Close()
+	})
+
+	// accepts that connection and this is the servers end.
+	connection, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// builds a session with default non logged in settings.
+	session := makeDefaultControlSession(connection)
+
+	// after the test it will close the control connection and any passive listener that PASV opened
+	t.Cleanup(func() {
+		connection.Close()
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+		}
+	})
+	// returns the pointer so the test works with this.
+	return &session
+}
+
+// sendPort gives PortHandler an IP and port as if the client had sent the
+// PORT command and it returns the reply from the server.
+func sendPort(t *testing.T, session *controlSession, ip string, port uint16) pi.FTPReply {
+	// report failures at the callers line rather than inside the helper
+	t.Helper()
+
+	// converting the ip string to an address and call handler directly.
+	reply, err := session.PortHandler(&pi.PortArgs{Ip: netip.MustParseAddr(ip), Port: port})
+
+	// err means that the handler itself failed and a rejected address is not an error.
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reply
+}
+
+// TestPortValidation verifies that the PORT command is accepted and returns a 200 reply.
+func TestPortValidation(t *testing.T) {
+	// each case is one PORT request and whether the server is going to accept it or not.
+	testCases := []struct {
+		name     string
+		ip       string
+		port     uint16
+		accepted bool
+	}{
+		// Same IP as the test client, with allowed port.
+		{"valid IPv4", "127.0.0.1", 50000, true},
+		// ports below 1024 are not allowed.
+		{"privilaged port", "127.0.0.1", 1023, false},
+		// not the client ip, so sever must not connect to it.
+		{"different host", "127.0.0.2", 50000, false},
+	}
+
+	for _, tc := range testCases {
+		// run each case as its own subtest.
+		t.Run(tc.name, func(t *testing.T) {
+			// fresh session so cases are not affected by eachother.
+			session := newPortSession(t)
+			reply := sendPort(t, session, tc.ip, tc.port)
+
+			// the expected is 200 (OK), or 501 (invalid) if rejected.
+			want := constants.CommandOkReply
+			if !tc.accepted {
+				want = constants.InvalidArgumentsReply
+			}
+			if reply != want {
+				t.Fatalf("replied with %v, wanted %v", reply, want)
+			}
+		})
+	}
+
+	// // Sets up a session with a real TCP control connection.
+	// session := newPortSession(t)
+
+	// // the test client is connected at 127.0.0.1 so this ip and port should be accepted by the server.
+	// reply := sendPort(t, session, "127.0.0.1", 50000)
+
+	// // CommandOkReply is the expected reply code for a successful PORT command.
+	// if reply != constants.CommandOkReply {
+	// 	t.Fatalf("expected 200 reply, found %v", reply)
+	// }
 }
