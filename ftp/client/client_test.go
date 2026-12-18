@@ -607,7 +607,7 @@ func TestActiveNoCallbackConnection(t *testing.T) {
 	// control connection should still be working after the fail
 	err = client.SetType(pi.ASCII, pi.NONPRINT, 0)
 	if err != nil {
-		t.Fatal("connection unusable after failed transfer got: %v", err)
+		t.Fatalf("connection unusable after failed transfer got: %v", err)
 	}
 }
 

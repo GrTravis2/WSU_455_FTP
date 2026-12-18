@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"strconv"
 	"time"
 	"unicode"
 
@@ -19,15 +21,16 @@ import (
 )
 
 type clientSession struct {
-	username   string
-	password   string
-	serverIp   string
-	serverPort string
-	openConn   net.Conn
-	reader     bufio.Reader
-	Type       pi.TypeCode
-	Mode       pi.ModeCode
-	Structure  pi.StructureCode
+	username       string
+	password       string
+	serverIp       string
+	serverPort     string
+	openConn       net.Conn
+	activeListener net.Listener
+	reader         bufio.Reader
+	Type           pi.TypeCode
+	Mode           pi.ModeCode
+	Structure      pi.StructureCode
 }
 
 var ErrLoginFailed = errors.New("FTP login failed")
@@ -53,6 +56,7 @@ func NewSessionContext(ctx context.Context, user string, pass string, ipV4 strin
 		ipV4,
 		port,
 		conn,
+		nil,
 		*bufio.NewReader(conn),
 		pi.ASCII,
 		pi.STREAM,
@@ -117,6 +121,12 @@ func (client *clientSession) login() error {
 
 func (client *clientSession) Quit() error {
 	defer client.openConn.Close()
+	defer func() {
+		if client.activeListener != nil {
+			client.activeListener.Close()
+			client.activeListener = nil
+		}
+	}()
 	reply, err := client.sendCmd(pi.MakeQuitCmd())
 	if err != nil {
 		return err
@@ -128,11 +138,54 @@ func (client *clientSession) Quit() error {
 }
 
 func (client *clientSession) Close() error {
+	if client.activeListener != nil {
+		client.activeListener.Close()
+		client.activeListener = nil
+	}
 	return client.openConn.Close()
 }
 
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
-	common.NotImplementedError()
+	// Port only carries ipV4 and make prot cmd will panic on a bad address
+	// we will check those first with this.
+	addr, err := netip.ParseAddr(ipV4)
+	if err != nil || !addr.Is4() {
+		return fmt.Errorf("Invalid IPv4 address: %q", ipV4)
+	}
+
+	// a new port replaces any listener from an earlier setport
+	if client.activeListener != nil {
+		client.activeListener.Close()
+		client.activeListener = nil
+	}
+
+	// listens for the servers callback
+	listener, err := net.Listen("tcp4", net.JoinHostPort(ipV4, strconv.Itoa(int(port))))
+	if err != nil {
+		return fmt.Errorf("unable to listen for the following data connection: %w", err)
+	}
+
+	// show the port we actually got, since the server rejects port 0
+	realPort := uint16(listener.Addr().(*net.TCPAddr).Port)
+
+	reply, err := client.sendCmd(pi.MakePortCmd(ipV4, realPort))
+	if err != nil {
+		listener.Close()
+		return err
+	}
+
+	// if the server refuses nothing will connect to the listener
+	if reply.Code >= 400 && reply.Code < 600 {
+		listener.Close()
+		return fmt.Errorf("%w: %s", ErrCommandRejected, reply.String())
+	}
+	if reply.Code != constants.CommandOkReply.Code {
+		listener.Close()
+		return fmt.Errorf("Unexpected server reply: %s", reply.String())
+	}
+
+	// accepted and will keep the listener until the next transfer uses it.
+	client.activeListener = listener
 	return nil
 }
 
