@@ -554,8 +554,9 @@ func (session *controlSession) RetrieveHandler(args *pi.RetrArgs) (pi.FTPReply, 
 	// switch case for active and passive port
 	switch {
 	case session.acceptedEndpoint.IsValid():
-		// active:
+		// active uses the saved address once, then clears it so each port is single use
 		endpoint := session.acceptedEndpoint
+		session.acceptedEndpoint = netip.AddrPort{}
 		addr := net.JoinHostPort(endpoint.Addr().String(), fmt.Sprintf("%d", endpoint.Port()))
 		dataConn, err = net.DialTimeout("tcp4", addr, 5*time.Second)
 
@@ -624,21 +625,36 @@ func (session *controlSession) StoreHandler(args *pi.StorArgs) (pi.FTPReply, err
 		}
 		return reply, nil
 	}
-	if session.dataConnListener == nil {
+	var dataConn net.Conn
+	var err error
+	// switch case for active and passive port
+	switch {
+	case session.acceptedEndpoint.IsValid():
+		// active uses the saved address once, then clears it so each port is single use
+		endpoint := session.acceptedEndpoint
+		session.acceptedEndpoint = netip.AddrPort{}
+		addr := net.JoinHostPort(endpoint.Addr().String(), fmt.Sprintf("%d", endpoint.Port()))
+		dataConn, err = net.DialTimeout("tcp4", addr, 5*time.Second)
+
+	case session.dataConnListener != nil:
+		listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
+		stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
+		defer stopListener()
+		if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+			return constants.DataConnectionFailToOpenReply, nil
+		}
+		dataConn, err = listenerWithDeadline.Accept()
+
+	default:
 		return constants.DataConnectionFailToOpenReply, nil
 	}
-	listenerWithDeadline, _ := session.dataConnListener.(*net.TCPListener)
-	stopListener := context.AfterFunc(session.ctx, func() { listenerWithDeadline.Close() })
-	defer stopListener()
-	if err := listenerWithDeadline.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
-		return constants.DataConnectionFailToOpenReply, nil
-	}
-	dataConn, err := listenerWithDeadline.Accept()
 	if err != nil {
-		session.dataConnListener.Close()
-		session.dataConnListener = nil
+		if session.dataConnListener != nil {
+			session.dataConnListener.Close()
+			session.dataConnListener = nil
+		}
 		return constants.DataConnectionFailToOpenReply, nil
 	}
 	var done chan bool = make(chan bool, 1) // chan that holds one bool to signal job done

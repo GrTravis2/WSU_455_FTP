@@ -146,14 +146,14 @@ func (client *clientSession) Close() error {
 }
 
 func (client *clientSession) SetPort(ipV4 string, port uint16) error {
-	// Port only carries ipV4 and make prot cmd will panic on a bad address
+	// Port only carries ipV4 and MakePortCmd will panic on a bad address
 	// we will check those first with this.
 	addr, err := netip.ParseAddr(ipV4)
 	if err != nil || !addr.Is4() {
 		return fmt.Errorf("Invalid IPv4 address: %q", ipV4)
 	}
 
-	// a new port replaces any listener from an earlier setport
+	// a new port replaces any listener from an earlier SetPort
 	if client.activeListener != nil {
 		client.activeListener.Close()
 		client.activeListener = nil
@@ -235,8 +235,19 @@ func (client *clientSession) SetStru(code pi.StructureCode) error {
 }
 
 func (client *clientSession) Retrieve(path string) error {
+
+	//active mode port is pending so skip PASV and let the helper accept the servers connection after the RETR reply
+	if client.activeListener != nil {
+		return fileOperationHelper(
+			client,
+			nil,
+			path,
+			pi.MakeRetrCmd(path),
+			common.StoreHelper,
+		)
+	}
 	// establish connection to FTP server
-	// start with sending username and checking reply
+	// requesting a passive data connection
 	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
@@ -262,8 +273,20 @@ func (client *clientSession) Retrieve(path string) error {
 }
 
 func (client *clientSession) Store(path string) error {
+
+	//active mode port is pending so skip PASV and let the helper accept the servers connection after the STOR reply
+	if client.activeListener != nil {
+		return fileOperationHelper(
+			client,
+			nil,
+			path,
+			pi.MakeStorCmd(path),
+			common.RetrieveHelper,
+		)
+	}
+
 	// establish connection to FTP server
-	// start with sending username and checking reply
+	// requesting a passive data connection
 	reply, err := client.sendCmd(pi.MakePASVCmd())
 	if err != nil {
 		return err
@@ -297,7 +320,12 @@ func fileOperationHelper(
 ) error {
 	// defer close in case of early return, its ok to close twice after handler called
 	// net.Conn.Close() does not panic if already closed :)
-	defer dataConn.Close()
+	defer func() {
+		if dataConn != nil {
+			dataConn.Close()
+		}
+	}()
+
 	info, err := os.Stat(path)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		if cmd.Token == pi.STOR { // client can't store a file that DNE locally
@@ -305,10 +333,21 @@ func fileOperationHelper(
 		}
 		// must be a retrieve command
 	}
+
 	// we don't support STOR/RETR on a directory, return early
-	if !errors.Is(err, os.ErrNotExist) && info.IsDir() {
+	if err == nil && info.IsDir() {
 		return constants.ErrPathIsADirectory
 	}
+
+	// active listener only after the local checks pass, clearing here also makes each port a single use.
+	listener := client.activeListener
+	client.activeListener = nil
+	defer func() {
+		if listener != nil {
+			listener.Close()
+		}
+	}()
+
 	// send command and catch responses
 	transferReply, err := client.sendCmd(cmd)
 	if err != nil {
@@ -316,8 +355,25 @@ func fileOperationHelper(
 	}
 	// check if data transfer started
 	if transferReply.Code != constants.FileStatusOkReply.Code && transferReply.Code != constants.DataConnectionAlreadyOpenReply.Code {
-		return fmt.Errorf("Retrieve initiation failed: %v", transferReply.String())
+		return fmt.Errorf("transfer initiation failed: %v", transferReply.String())
 	}
+
+	//server connects back after receiving the command so the accept has to come after the reply check
+	if listener != nil {
+		tcpListener, ok := listener.(*net.TCPListener)
+		if !ok {
+			return errors.New("Active listener is not a TCP listener")
+		}
+		if err := tcpListener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+			return fmt.Errorf("Unable to set listener deadline: %w", err)
+		}
+		dataConn, err = tcpListener.Accept()
+		if err != nil {
+			return fmt.Errorf("Server did not connect to the active listener: %w", err)
+		}
+		listener.Close()
+	}
+
 	var file *os.File = nil
 	if cmd.Token == pi.STOR {
 		file, err = os.OpenFile(path, os.O_RDONLY, 0o644)

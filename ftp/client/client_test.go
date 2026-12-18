@@ -598,9 +598,9 @@ func TestActiveNoCallbackConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// server can't connect back so store should fail.
+	// server can't connect back so the case is expected to fail.
 	err = client.Store("testFile.txt")
-	if err != nil {
+	if err == nil {
 		t.Fatal("Expected store to fail with no callback")
 	}
 
